@@ -1,13 +1,10 @@
 #pragma once
-// =============================================================================
 // shm_server.hpp — SHM Server，worker 线程池（每 worker 独立 epoll）
-// =============================================================================
 // start() 流程：
 //   1. bind + listen Unix socket
 //   2. 启动 N 个 worker 线程，每个独立 epoll 循环
 //   3. 主线程 accept → handshake → round-robin 分配给 worker
 //   4. worker 通过 pipe 收到新客户端 req_fd → 加入 epoll → read_request → 派发
-// =============================================================================
 
 #include "general/abstract.hpp"
 #include "general/shm_channel.hpp"
@@ -44,10 +41,9 @@ namespace lcz_rpc
 
         void start() override
         {
-            // std::cerr << "[TRACE] ShmServer::start() entered, path=" << _notify_path << std::endl;
             _listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-            // std::cerr << "[TRACE] socket() returned fd=" << _listen_fd << std::endl;
-            if (_listen_fd < 0)
+            const int listen_fd = _listen_fd.load();
+            if (listen_fd < 0)
             {
                 LCZ_ERROR("[ShmServer] socket failed errno=%d", errno);
                 return;
@@ -56,24 +52,22 @@ namespace lcz_rpc
             addr.sun_family = AF_UNIX;
             strncpy(addr.sun_path, _notify_path.c_str(), sizeof(addr.sun_path) - 1);
             unlink(_notify_path.c_str());
-            // std::cerr << "[TRACE] bind(" << _notify_path << ")" << std::endl;
-            if (bind(_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+            if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
             {
                 LCZ_ERROR("[ShmServer] bind %s failed errno=%d", _notify_path.c_str(), errno);
-                close(_listen_fd);
+                close_listen_fd(false);
                 return;
             }
-            // std::cerr << "[TRACE] bind+listen OK, fd=" << _listen_fd << std::endl;
-            if (listen(_listen_fd, _max_clients) < 0)
+            if (listen(listen_fd, _max_clients) < 0)
             {
                 LCZ_ERROR("[ShmServer] listen failed errno=%d", errno);
-                close(_listen_fd);
+                close_listen_fd(false);
                 unlink(_notify_path.c_str());
                 return;
             }
             // accept 超时 500ms：bind 之后再设，避免干扰 socket 创建
             struct timeval tv = {0, 500000};
-            setsockopt(_listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
             // 2. 创建 worker（先加入 vector，再启动线程）
             _running = true;
@@ -107,7 +101,7 @@ namespace lcz_rpc
             int round_robin = 0;
             while (_running)
             {
-                int conn_fd = accept(_listen_fd, nullptr, nullptr);
+                int conn_fd = accept(listen_fd, nullptr, nullptr);
                 if (conn_fd < 0)
                 {
                     if (!_running)
@@ -154,11 +148,11 @@ namespace lcz_rpc
                 std::string body = msg->serialize();
                 if (!entry->channel.write_response(body, msg->msgType()))
                 {
-                    // 写失败时不能 notify：客户端等不到这条响应，只能等到超时
+                    // write_response 失败时不会通知：客户端等不到这条响应，只能等到超时
                     LCZ_ERROR("[ShmServer] write_response failed, response dropped, id=%s", msg->rid().c_str());
                     return false;
                 }
-                entry->channel.notify_resp();
+                // write_response 发布成功后已通知一次，调用方不再补 notify
                 return true; });
                 entry->conn = conn;
 
@@ -178,7 +172,7 @@ namespace lcz_rpc
                          next_id - 1, wid, shm_name.c_str(), req_fd);
             }
 
-            close(_listen_fd);
+            close_listen_fd(false);
             unlink(_notify_path.c_str());
 
             // 等待 worker 退出
@@ -197,12 +191,8 @@ namespace lcz_rpc
                 if (w->thread.joinable())
                     w->thread.request_stop();
             }
-            if (_listen_fd >= 0)
-            {
-                shutdown(_listen_fd, SHUT_RDWR); // 强制唤醒阻塞在 accept() 的线程
-                close(_listen_fd);
-                _listen_fd = -1;
-            }
+            // shutdown 唤醒阻塞在 accept() 的线程；exchange 保证只有一个线程 close
+            close_listen_fd(true);
         }
         ~ShmServer()
         {
@@ -235,6 +225,17 @@ namespace lcz_rpc
             std::mutex mtx;
             std::unordered_map<int, std::shared_ptr<ClientEntry>> clients;
         };
+
+        // stop() 与 start() 都可能关 listen fd：exchange 让 fd 只有一个关闭方
+        void close_listen_fd(bool wake_accept)
+        {
+            int fd = _listen_fd.exchange(-1);
+            if (fd < 0)
+                return;
+            if (wake_accept)
+                shutdown(fd, SHUT_RDWR);
+            close(fd);
+        }
 
         void workerLoop(std::stop_token token, int worker_id)
         {
@@ -327,7 +328,7 @@ namespace lcz_rpc
         size_t _req_size, _resp_size;
         int _max_clients;
         int _worker_count;
-        int _listen_fd = -1;
+        std::atomic<int> _listen_fd{-1};
         std::atomic<bool> _running{false};
 
         std::vector<std::unique_ptr<Worker>> _workers;

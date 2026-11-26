@@ -1,7 +1,5 @@
 #pragma once
-// =============================================================================
 // shm_client_zc.hpp — 零拷贝 SHM Client，多客户端
-// =============================================================================
 
 #include "general/abstract.hpp"
 #include "general/shm_channel.hpp"
@@ -98,6 +96,12 @@ namespace lcz_rpc
                 }
                 return false;
             }
+            // 后台线程已判定对端消失：不再往无人消费的 ring 里写
+            if (_conn && !_conn->connected())
+            {
+                _conn->setLastSendError(RpcError::CONN_CLOSED);
+                return false;
+            }
 
             flatbuffers::FlatBufferBuilder builder(256);
             auto id = builder.CreateString(req->rid());
@@ -141,7 +145,7 @@ namespace lcz_rpc
                 }
                 return false;
             }
-            _channel.notify_req();
+            // write_request 发布成功后已通知一次，调用方不再补 notify
             return true;
         }
 

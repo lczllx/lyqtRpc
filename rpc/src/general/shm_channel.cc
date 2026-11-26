@@ -57,7 +57,7 @@ namespace lcz_rpc
         }
     }
 
-    // ====== Server 端 ======
+    // Server 端
     bool ShmChannel::create(const std::string &name, size_t req_buf_size, size_t resp_buf_size)
     {
         LCZ_DEBUG("ShmChannel::create name=%s req_size=%zu resp_size=%zu",
@@ -149,7 +149,7 @@ namespace lcz_rpc
         return true;
     }
 
-    // ====== Client 端 ======
+    // Client 端
     bool ShmChannel::open(const std::string &name, int timeout_ms)
     {
         LCZ_DEBUG("ShmChannel::open name=%s", name.c_str());
@@ -245,7 +245,7 @@ namespace lcz_rpc
         return true;
     }
 
-    // ====== 内部：写一帧到指定通道 ======
+    // 内部：写一帧到指定通道
     // ch        — req_channel 或 resp_channel
     // data_base — 该通道数据区的起始地址
     // body      — 已序列化好的消息体
@@ -374,7 +374,7 @@ namespace lcz_rpc
         }
     }
 
-    // ====== 内部：读取一帧视图（不拷贝，不推进 read_idx） ======
+    // 内部：读取一帧视图（不拷贝，不推进 read_idx）
     bool ShmChannel::read_frame_view(ShmRingBuf &ch, char *data_base,
                                      uint64_t &pinned_end, FrameView &view)
     {
@@ -451,7 +451,7 @@ namespace lcz_rpc
         pinned_end = 0;
     }
 
-    // ====== 内部：从指定通道读一帧（拷贝版，保留给 JSON 路径和测试） ======
+    // 内部：从指定通道读一帧（拷贝版，保留给 JSON 路径和测试）
     bool ShmChannel::read_from(ShmRingBuf &ch, char *data_base,
                                std::string &body, MsgType &type)
     {
@@ -467,13 +467,15 @@ namespace lcz_rpc
         return true;
     }
 
-    // ====== 请求方向（Client → Server） ======
+    // 请求方向（Client → Server）
     // 委托到 write_to / read_from，走 req_channel
     bool ShmChannel::write_request(std::string_view body, MsgType type, int wait_ms)
     {
         LCZ_DEBUG("write_request: body_len=%zu type=%d wait_ms=%d",
                   body.size(), static_cast<int>(type), wait_ms);
         bool ok = write_to(_ctrl->req_channel, _req_data, body, type, wait_ms);
+        if (ok)
+            notify_req(); // 发布成功恰好通知一次；失败不回滚已发布的帧
         LCZ_DEBUG("write_request result=%d", ok);
         return ok;
     }
@@ -485,13 +487,15 @@ namespace lcz_rpc
         return ok;
     }
 
-    // ====== 响应方向（Server → Client） ======
+    // 响应方向（Server → Client）
     // 委托到 write_to / read_from，走 resp_channel
     bool ShmChannel::write_response(std::string_view body, MsgType type, int wait_ms)
     {
         LCZ_DEBUG("write_response: body_len=%zu type=%d wait_ms=%d",
                   body.size(), static_cast<int>(type), wait_ms);
         bool ok = write_to(_ctrl->resp_channel, _resp_data, body, type, wait_ms);
+        if (ok)
+            notify_resp(); // 发布成功恰好通知一次；失败不回滚已发布的帧
         LCZ_DEBUG("write_response result=%d", ok);
         return ok;
     }
@@ -503,7 +507,7 @@ namespace lcz_rpc
         return ok;
     }
 
-    // ====== 零拷贝读视图 ======
+    // 零拷贝读视图
     bool ShmChannel::read_request_view(FrameView &view)
     {
         return read_frame_view(_ctrl->req_channel, _req_data, _req_pin_end, view);
@@ -528,7 +532,7 @@ namespace lcz_rpc
         destroy();
     }
 
-    // ====== 生命周期 ======
+    // 生命周期
     void ShmChannel::destroy()
     {
         LCZ_DEBUG("ShmChannel::destroy name=%s addr=%p shm_fd=%d is_creator=%d",
@@ -558,7 +562,20 @@ namespace lcz_rpc
             LCZ_DEBUG("shm_unlink %s", _name.c_str());
             shm_unlink(_name.c_str());
         }
-        // 4. 清空指针，防止悬挂引用；未释放的读视图随映射一起失效
+        // 4. 关闭 eventfd：handshake/setup_notify/set_* 传入后归 ShmChannel 所有
+        if (_req_notify_fd >= 0)
+        {
+            LCZ_DEBUG("close req_notify_fd=%d", _req_notify_fd);
+            close(_req_notify_fd);
+            _req_notify_fd = -1;
+        }
+        if (_resp_notify_fd >= 0)
+        {
+            LCZ_DEBUG("close resp_notify_fd=%d", _resp_notify_fd);
+            close(_resp_notify_fd);
+            _resp_notify_fd = -1;
+        }
+        // 5. 清空指针，防止悬挂引用；未释放的读视图随映射一起失效
         _ctrl = nullptr;
         _req_data = nullptr;
         _resp_data = nullptr;
@@ -566,12 +583,15 @@ namespace lcz_rpc
         _resp_pin_end = 0;
         LCZ_DEBUG("ShmChannel::destroy done");
     }
-    // ====== 对端存活检查 ======
+    // 对端存活检查
     // 客户端用：ready 被创建者撤掉，或创建者进程已不存在（kill(pid,0)=ESRCH），
     // 都说明这条通道不会再有人处理请求。pid<=0 或 pid 是自己时无法/无需判断。
     bool ShmChannel::peerAlive() const
     {
         if (!_ctrl)
+            return false;
+        // 通知 fd 已失效：即使对端进程还在，也无法再唤醒它处理新帧
+        if (notify_broken())
             return false;
         if (!_ctrl->ready.load(std::memory_order_acquire))
             return false;
@@ -583,7 +603,7 @@ namespace lcz_rpc
         return errno != ESRCH; // EPERM 等说明进程还在，只是没权限发信号
     }
 
-    // ====== SCM_RIGHTS 工具函数：跨进程传递文件描述符 ======
+    // SCM_RIGHTS 工具函数：跨进程传递文件描述符
     // 内核做的事：在目标进程的 fd 表中创建新条目，指向同一个 struct file
     // 所以两个进程里的 fd 编号可以不同，但它们指向同一个 eventfd 内核对象
 
@@ -647,7 +667,7 @@ namespace lcz_rpc
         return fd;
     }
 
-    // ====== Server 端：bind + listen → accept → 交换 eventfd ======
+    // Server 端：bind + listen → accept → 交换 eventfd
     // Server 创建 req_notify_fd，通过 Unix socket 发给 Client，
     // 然后从同一连接收 Client 创建的 resp_notify_fd。
     // 握手完成后 conn_fd 关闭，后续通知直接读写 eventfd。
@@ -717,7 +737,7 @@ namespace lcz_rpc
         return true;
     }
 
-    // ====== Client 端：connect → 交换 eventfd ======
+    // Client 端：connect → 交换 eventfd
     bool ShmChannel::setup_notify_client(const std::string &notify_path)
     {
         LCZ_DEBUG("setup_notify_client: notify_path=%s", notify_path.c_str());
@@ -767,7 +787,7 @@ namespace lcz_rpc
         return true;
     }
 
-    // ====== 多客户端握手（Server 端） ======
+    // 多客户端握手（Server 端）
     // 在已 accept 的 conn_fd 上：创建 req eventfd → 发给 client → 发 SHM 名字 → 收 resp eventfd
     bool ShmChannel::handshake_server(int conn_fd, int &req_fd, int &resp_fd,
                                       const std::string &shm_name)
@@ -805,7 +825,7 @@ namespace lcz_rpc
         return true;
     }
 
-    // ====== 多客户端握手（Client 端） ======
+    // 多客户端握手（Client 端）
     // 在已 connect 的 conn_fd 上：收 req eventfd → 收 SHM 名字 → 创建 resp eventfd → 发给 server
     bool ShmChannel::handshake_client(int conn_fd, int &req_fd, int &resp_fd,
                                       std::string &shm_name)
@@ -844,7 +864,7 @@ namespace lcz_rpc
         return true;
     }
 
-    // ====== 零拷贝写入原语（FlatBuffers/Protobuf 直接写入 ring buffer） ======
+    // 零拷贝写入原语（FlatBuffers/Protobuf 直接写入 ring buffer）
 
     std::span<char> ShmChannel::req_write_ptr()
     {

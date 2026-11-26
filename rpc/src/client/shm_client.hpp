@@ -1,15 +1,12 @@
 #pragma once
-// =============================================================================
 // shm_client.hpp — 共享内存 Transport Client 端（支持多客户端）
-// =============================================================================
 // connect() 流程：
 //   1. socket + connect Unix socket
 //   2. handshake_client 交换 eventfd + 接收 SHM 名字
 //   3. channel.open(shm_name)
 //   4. 后台线程 epoll 监听 resp_notify_fd → drain_responses → _cb_message 派发
 //
-// send(): 序列化 → write_request → notify_req() 通知 Server
-// =============================================================================
+// send(): 序列化 → write_request（内部发布后恰好通知 Server 一次）
 
 #include "general/abstract.hpp"
 #include "general/shm_channel.hpp"
@@ -105,6 +102,12 @@ namespace lcz_rpc
                 }
                 return false;
             }
+            // 后台线程已判定对端消失：不再往无人消费的 ring 里写
+            if (_conn && !_conn->connected())
+            {
+                _conn->setLastSendError(RpcError::CONN_CLOSED);
+                return false;
+            }
 
             std::string body = msg->serialize();
             // 单帧超过 ring 容量：配置/载荷问题，重试不会变好
@@ -135,7 +138,7 @@ namespace lcz_rpc
                 }
                 return false;
             }
-            _channel.notify_req();
+            // write_request 发布成功后已通知一次，调用方不再补 notify
             return true;
         }
 

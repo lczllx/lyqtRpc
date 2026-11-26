@@ -1,12 +1,9 @@
-// =============================================================================
 // test_shm_channel.cc — 共享内存 Transport 单测
-// -----------------------------------------------------------------------------
 // 总测什么：create/open 生命周期、单帧读写往返、双通道不串扰、
 //           跳过帧边界 wrap、大消息、空读返回 false、反复销毁重建不残留、
 //           零拷贝读视图（pin/release、生产者不覆盖、帧头损坏拒绝前进）。
 // 不测什么：跨进程 / 多线程内存序（见 test_shm_memory_order.cc），
 //           真实进程崩溃 / 半写 / 满环 BACKOFF / notify 丢失（见 test_shm_fault.cc）。
-// =============================================================================
 
 #include <gtest/gtest.h>
 #include <cstring>
@@ -14,11 +11,16 @@
 #include <memory>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/eventfd.h>
+#include <fcntl.h>
 #include <thread>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 
 #include "src/general/shm_channel.hpp"
 #include "src/server/shm_server.hpp"
+#include "src/server/shm_server_proto.hpp"
 #include "src/client/shm_client.hpp"
 #include "src/general/shm_connection.hpp"
 #include "src/general/message.hpp"
@@ -38,9 +40,7 @@ protected:
     }
 };
 
-// -----------------------------------------------------------------------------
-// §1 生命周期
-// -----------------------------------------------------------------------------
+// 1. 生命周期
 
 // create + destroy：共享内存文件在 /dev/shm 下创建和销毁
 TEST_F(ShmChannelTest, CreateAndDestroy) {
@@ -210,9 +210,7 @@ TEST_F(ShmChannelTest, DoubleOpenFails) {
     ch2.destroy();
 }
 
-// -----------------------------------------------------------------------------
-// §2 单帧读写往返
-// -----------------------------------------------------------------------------
+// 2. 单帧读写往返
 
 // 写一帧 → 同一进程读回 → 数据一致
 TEST_F(ShmChannelTest, SingleFrameRoundtrip) {
@@ -263,9 +261,7 @@ TEST_F(ShmChannelTest, ReadEmptyReturnsFalse) {
     ch.destroy();
 }
 
-// -----------------------------------------------------------------------------
-// §3 跳过帧边界：消息正好卡在 buffer 尾部
-// -----------------------------------------------------------------------------
+// 3. 跳过帧边界：消息正好卡在 buffer 尾部
 
 // buffer 很小，故意用一个填满大部分空间的负载，再写一帧触发 skip
 TEST_F(ShmChannelTest, WrapAroundWithSkipFrame) {
@@ -346,9 +342,7 @@ TEST_F(ShmChannelTest, PartialSkipFrameAtTailResponse) {
     shm_unlink("/test_shm_partial_resp");
 }
 
-// -----------------------------------------------------------------------------
-// §4 边界条件
-// -----------------------------------------------------------------------------
+// 4. 边界条件
 
 // body 为空串 → 帧头 8 字节 + 空 body
 TEST_F(ShmChannelTest, EmptyBody) {
@@ -379,9 +373,7 @@ TEST_F(ShmChannelTest, MultipleFramesOrdered) {
     ch.destroy();
 }
 
-// -----------------------------------------------------------------------------
-// §5 单进程 Server/Client 模拟
-// -----------------------------------------------------------------------------
+// 5. 单进程 Server/Client 模拟
 
 // 同一进程内 create + open 两个 ShmChannel → 模拟跨进程读写
 TEST_F(ShmChannelTest, SimulatedCrossProcess) {
@@ -403,9 +395,7 @@ TEST_F(ShmChannelTest, SimulatedCrossProcess) {
     server.destroy();
 }
 
-// =============================================================================
-// §6 ShmConnection：虚拟连接句柄
-// =============================================================================
+// 6. ShmConnection：虚拟连接句柄
 
 // send() 将消息转发到注入的 _sender 回调，并把回调结果原样返回
 TEST_F(ShmChannelTest, ShmConnectionSendDelegates) {
@@ -490,9 +480,7 @@ TEST_F(ShmChannelTest, ShmConnectionPeerAddress) {
     EXPECT_EQ(conn.peerAddress(), "shm://test_conn");
 }
 
-// =============================================================================
-// §7 ShmServer / ShmClient：完整 RPC 往返
-// =============================================================================
+// 7. ShmServer / ShmClient：完整 RPC 往返
 
 // Server start + Client connect → send 请求 → Server 处理 → 回响应 → Client 收到
 TEST_F(ShmChannelTest, ServerClientRoundtrip) {
@@ -517,7 +505,10 @@ TEST_F(ShmChannelTest, ServerClientRoundtrip) {
         resp->setRcode(lcz_rpc::RespCode::SUCCESS);
         resp->setResult(r);
         conn->send(resp);
-        handled = true;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            handled = true;
+        }
     });
 
     // 后台线程跑 server（start 阻塞在 epoll 事件循环）
@@ -553,10 +544,13 @@ TEST_F(ShmChannelTest, ServerClientRoundtrip) {
     // 等 Client 后台线程收到响应
     {
         std::unique_lock<std::mutex> lk(mtx);
-        EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(2), [&]{ return got_response; }));
+        // wait_for 走 pthread_cond_clockwait，TSan 未拦截该调用，会误报互斥量未释放；
+        // 用 system_clock 的 wait_until 走 pthread_cond_timedwait。
+        EXPECT_TRUE(cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(2),
+                                  [&]{ return got_response; }));
+        EXPECT_EQ(result, 30);
+        EXPECT_TRUE(handled);
     }
-    EXPECT_EQ(result, 30);
-    EXPECT_TRUE(handled);
 
     server.stop();
     server_thread.join();
@@ -602,7 +596,7 @@ TEST_F(ShmChannelTest, ServerDrainsWithoutNotify) {
     std::thread server_thread([&]() { server.start(); });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    // 手工握手拿到通道，写完请求后故意不 write eventfd
+    // 手工握手拿到通道，但把 notify fd 置 -1：写请求时无法唤醒 Server
     int conn_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     ASSERT_GE(conn_fd, 0);
     struct sockaddr_un addr = {};
@@ -616,8 +610,12 @@ TEST_F(ShmChannelTest, ServerDrainsWithoutNotify) {
 
     ShmChannel ch;
     ASSERT_TRUE(ch.open(shm_name));
-    ch.set_req_notify_fd(req_fd);
-    ch.set_resp_notify_fd(resp_fd);
+    // 不把 eventfd 交给 channel：write_request 内部的 notify 变成空操作，
+    // 模拟通知丢失；Server 仍应靠 500ms 超时兜底排空。
+    ch.set_req_notify_fd(-1);
+    ch.set_resp_notify_fd(-1);
+    close(req_fd);
+    close(resp_fd);
 
     auto req = lcz_rpc::MessageFactory::create<lcz_rpc::RpcRequest>();
     req->setId("lost-notify-1");
@@ -627,11 +625,11 @@ TEST_F(ShmChannelTest, ServerDrainsWithoutNotify) {
     params["num2"] = 2;
     req->setParams(params);
     ASSERT_TRUE(ch.write_request(req->serialize(), lcz_rpc::MsgType::REQ_RPC));
-    // 故意不调用 ch.notify_req()
 
     {
         std::unique_lock<std::mutex> lk(mtx);
-        EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(3), [&] { return handled; }));
+        EXPECT_TRUE(cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(3),
+                                  [&] { return handled; }));
     }
 
     ch.destroy();
@@ -639,9 +637,7 @@ TEST_F(ShmChannelTest, ServerDrainsWithoutNotify) {
     server_thread.join();
 }
 
-// -----------------------------------------------------------------------------
-// §背压：ring 满时有界等待，而不是空转 3 次立即失败
-// -----------------------------------------------------------------------------
+// 背压：ring 满时有界等待，而不是空转 3 次立即失败
 
 // 满环 + 有等待预算：必须真的等到预算耗尽才失败（旧实现是 3 次空转，几乎立即返回）
 TEST_F(ShmChannelTest, FullRingWaitsBudgetBeforeFailing) {
@@ -756,9 +752,7 @@ TEST_F(ShmChannelTest, OversizeFrameFailsImmediately) {
     ch.destroy();
 }
 
-// -----------------------------------------------------------------------------
-// §8 零拷贝读视图：body 指向 ring、release 前 read_idx 不前进
-// -----------------------------------------------------------------------------
+// 8. 零拷贝读视图：body 指向 ring、release 前 read_idx 不前进
 
 // 视图内容与类型正确；未 release 时不能读到下一帧，release 后正常
 TEST_F(ShmChannelTest, ReadViewRoundtripAndRelease) {
@@ -897,6 +891,149 @@ TEST_F(ShmChannelTest, ReadViewRejectsCorruptFrameLen) {
         ch.destroy();
         shm_unlink(name.c_str());
     }
+}
+
+// 通知职责：公开写操作发布成功后恰好通知一次，调用方不再补通知
+
+TEST_F(ShmChannelTest, WriteRequestNotifiesExactlyOnce) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_notify_req_once", 4096, 4096));
+    int efd = eventfd(0, EFD_NONBLOCK);
+    ASSERT_GE(efd, 0);
+    ch.set_req_notify_fd(efd);
+
+    ASSERT_TRUE(ch.write_request("a", MsgType::REQ_RPC_PROTO, 0));
+    uint64_t v = 0;
+    ASSERT_EQ(::read(efd, &v, sizeof(v)), static_cast<ssize_t>(sizeof(v)));
+    EXPECT_EQ(v, 1u);
+
+    // 同一帧不能有第二次通知
+    EXPECT_EQ(::read(efd, &v, sizeof(v)), -1);
+    EXPECT_EQ(errno, EAGAIN);
+
+    ch.destroy(); // destroy 负责关闭 channel 持有的 notify fd
+    EXPECT_EQ(::fcntl(efd, F_GETFD), -1);
+}
+
+TEST_F(ShmChannelTest, WriteResponseNotifiesExactlyOnce) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_notify_resp_once", 4096, 4096));
+    int efd = eventfd(0, EFD_NONBLOCK);
+    ASSERT_GE(efd, 0);
+    ch.set_resp_notify_fd(efd);
+
+    ASSERT_TRUE(ch.write_response("b", MsgType::RSP_RPC_PROTO, 0));
+    uint64_t v = 0;
+    ASSERT_EQ(::read(efd, &v, sizeof(v)), static_cast<ssize_t>(sizeof(v)));
+    EXPECT_EQ(v, 1u);
+
+    EXPECT_EQ(::read(efd, &v, sizeof(v)), -1);
+    EXPECT_EQ(errno, EAGAIN);
+
+    ch.destroy();
+    EXPECT_EQ(::fcntl(efd, F_GETFD), -1);
+}
+
+TEST_F(ShmChannelTest, DestroyClosesNotifyFdsAndIsIdempotent) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_notify_destroy", 4096, 4096));
+    int req_fd = eventfd(0, EFD_NONBLOCK);
+    int resp_fd = eventfd(0, EFD_NONBLOCK);
+    ASSERT_GE(req_fd, 0);
+    ASSERT_GE(resp_fd, 0);
+    ch.set_req_notify_fd(req_fd);
+    ch.set_resp_notify_fd(resp_fd);
+
+    ch.destroy();
+    EXPECT_EQ(::fcntl(req_fd, F_GETFD), -1);
+    EXPECT_EQ(::fcntl(resp_fd, F_GETFD), -1);
+    ch.destroy(); // 二次 destroy 不能重复 close 别的 fd 或崩溃
+}
+
+TEST_F(ShmChannelTest, NotifyFailureDoesNotRollbackPublishedFrame) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_notify_broken", 4096, 4096));
+    int efd = eventfd(0, EFD_NONBLOCK);
+    ASSERT_GE(efd, 0);
+    ch.set_req_notify_fd(efd);
+    close(efd); // channel 仍持有 fd 编号，write 会得到 EBADF
+
+    ASSERT_TRUE(ch.write_request("still-published", MsgType::REQ_RPC_PROTO, 0));
+    EXPECT_GE(ch.notify_errors(), 1u);
+    EXPECT_TRUE(ch.notify_broken());
+    EXPECT_FALSE(ch.peerAlive());
+
+    // 帧已经发布：通知失败不回滚 write_idx
+    std::string body;
+    MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(body, "still-published");
+
+    ch.set_req_notify_fd(-1); // 避免 destroy 对已关闭 fd 二次 close
+    ch.destroy();
+}
+
+// ShmServerProto 没有 Channel 读回调之外的兜底；通知丢失时必须靠 500ms 定时器排空
+TEST_F(ShmChannelTest, ProtoServerDrainsWithoutNotify) {
+    const std::string suffix = std::to_string(getpid());
+    const std::string notify_path = "lcz_shm_test_proto_lost_" + suffix;
+    const std::string shm_prefix = "lcz_shm_test_proto_lost_shm_" + suffix;
+    unlink(notify_path.c_str());
+
+    lcz_rpc::ShmServerProto server(notify_path, shm_prefix,
+                                   1024 * 1024, 1024 * 1024, 16, 1);
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool handled = false;
+    server.setMessageCallback([&](const lcz_rpc::BaseConnection::ptr &,
+                                  lcz_rpc::BaseMessage::ptr &msg) {
+        auto req = std::dynamic_pointer_cast<lcz_rpc::ProtoRpcRequest>(msg);
+        if (req && req->method() == "ping") {
+            std::lock_guard<std::mutex> lk(mtx);
+            handled = true;
+            cv.notify_one();
+        }
+    });
+
+    std::thread server_thread([&]() { server.start(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    int conn_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_GE(conn_fd, 0);
+    struct sockaddr_un addr = {};
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, notify_path.c_str(), sizeof(addr.sun_path) - 1);
+    ASSERT_EQ(::connect(conn_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)), 0);
+
+    int req_fd = -1, resp_fd = -1;
+    std::string shm_name;
+    ASSERT_TRUE(ShmChannel::handshake_client(conn_fd, req_fd, resp_fd, shm_name));
+    close(conn_fd);
+
+    ShmChannel ch;
+    ASSERT_TRUE(ch.open(shm_name));
+    // 不安装 notify fd：write_request 的 notify 是空操作，请求只能靠定时器发现
+    ch.set_req_notify_fd(-1);
+    ch.set_resp_notify_fd(-1);
+    close(req_fd);
+    close(resp_fd);
+
+    auto req = lcz_rpc::MessageFactory::create<lcz_rpc::ProtoRpcRequest>();
+    req->setId("proto-lost-1");
+    req->setMethod("ping");
+    req->setBody("x");
+    ASSERT_TRUE(ch.write_request(req->serialize(), MsgType::REQ_RPC_PROTO));
+
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        EXPECT_TRUE(cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(3),
+                                  [&] { return handled; }));
+    }
+
+    server.stop(); // 先停 worker（stop 内 join），再销毁本端通道
+    server_thread.join();
+    ch.destroy();
+    unlink(notify_path.c_str());
 }
 
 // 默认段大小从 64MB 降到 8MB（按 64 客户端算，单方向常驻页从 4GB 降到 512MB）

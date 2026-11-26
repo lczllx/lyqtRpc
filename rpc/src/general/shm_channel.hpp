@@ -6,21 +6,22 @@
 #include <span>
 #include "log_system/lcz_log.h"
 
-#include <sys/mman.h>    // shm_open, mmap, munmap, shm_unlink
-#include <sys/stat.h>    // S_IRUSR, S_IWUSR（shm_open 权限）
-#include <fcntl.h>       // O_CREAT, O_RDWR, O_EXCL
-#include <unistd.h>      // ftruncate, close, unlink
-#include <sys/eventfd.h> // eventfd, EFD_NONBLOCK, EFD_SEMAPHORE
-#include <sys/socket.h>  // socket, bind, listen, accept, connect, sendmsg, recvmsg
-#include <sys/un.h>      // sockaddr_un, AF_UNIX
-#include <arpa/inet.h>   // htonl, ntohl
-#include <cstring>       // memcpy, strcpy
-#include <atomic>        // std::atomic, memory_order_*
-#include <cassert>       // static_assert
-#include <new>           // placement new
-#include <string>        // std::string
-#include <string_view>   // std::string_view
-#include <memory>        // std::shared_ptr
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <atomic>
+#include <cassert>
+#include <new>
+#include <string>
+#include <string_view>
+#include <memory>
 
 #include "abstract.hpp"
 #include "message.hpp"
@@ -85,7 +86,7 @@ namespace lcz_rpc
     public:
         using ptr = std::shared_ptr<ShmChannel>;
 
-        // ====== Server 端 ======
+        // Server 端
         bool create(const std::string &name, size_t req_buf_size, size_t resp_buf_size);
         //   shm_open(O_CREAT|O_RDWR|O_EXCL, 0600)；EEXIST 时仅回收创建者已退出的残留段
         //   → ftruncate(CTRL_SIZE + req_size + resp_size)
@@ -93,21 +94,23 @@ namespace lcz_rpc
         //   → placement new ShmControl(_addr)
         //   → ctrl->ready.store(true, release)
 
-        // ====== Client 端 ======
+        // Client 端
         bool open(const std::string &name, int timeout_ms = SHM_READY_TIMEOUT_MS);
         //   shm_open → fstat → mmap → 等 ready（超时返回 false）→ 校验 magic/version
 
-        // ====== 请求方向（Client → Server） ======
+        // 请求方向（Client → Server）
         // wait_ms > 0 时 ring 满会阻塞等待空位（有界背压），超时才返回 false
+        // 发布成功后内部恰好 notify_req() 一次；调用方不要再手动通知
         // read_* 拷贝到 std::string；read_*_view 直接给出 ring 内的视图（见下）
         bool write_request(std::string_view body, MsgType type, int wait_ms = SHM_REQUEST_WAIT_MS);
         bool read_request(std::string &body, MsgType &type);
 
-        // ====== 响应方向（Server → Client） ======
+        // 响应方向（Server → Client）
+        // 发布成功后内部恰好 notify_resp() 一次；调用方不要再手动通知
         bool write_response(std::string_view body, MsgType type, int wait_ms = SHM_RESPONSE_WAIT_MS);
         bool read_response(std::string &body, MsgType &type);
 
-        // ====== 零拷贝读视图（与 write_ptr 对称） ======
+        // 零拷贝读视图（与 write_ptr 对称）
         // body 直接指向 ring 内已提交的帧，不做拷贝；read_idx 在 release 前停在
         // 该帧起点，生产者据此认为这块内存仍被占用，不会覆盖它。
         // 契约：同一方向 read → release 必须成对；未 release 时再次 read 返回 false
@@ -128,11 +131,11 @@ namespace lcz_rpc
         size_t req_capacity() const { return _ctrl ? _ctrl->req_channel.data_size : 0; }
         size_t resp_capacity() const { return _ctrl ? _ctrl->resp_channel.data_size : 0; }
 
-        // ====== 初始化握手（单客户端模式，保留向后兼容） ======
+        // 初始化握手（单客户端模式，保留向后兼容）
         bool setup_notify_server(const std::string &notify_path);
         bool setup_notify_client(const std::string &notify_path);
 
-        // ====== 初始化握手（多客户端模式） ======
+        // 初始化握手（多客户端模式）
         // Server 端：在已 accept 的 conn_fd 上交换 eventfd + 发送 SHM 名字
         static bool handshake_server(int conn_fd, int &req_fd, int &resp_fd,
                                      const std::string &shm_name);
@@ -144,31 +147,45 @@ namespace lcz_rpc
         int resp_notify_fd() const { return _resp_notify_fd; } // Server→Client
 
         // 外部设置 eventfd（多客户端 handshake 由外部传入）
-        void set_req_notify_fd(int fd) { _req_notify_fd = fd; }
-        void set_resp_notify_fd(int fd) { _resp_notify_fd = fd; }
-
-        // 写完数据后通知对端（Producer 调）
-        void notify_req()
+        void set_req_notify_fd(int fd)
         {
-            uint64_t one = 1;
-            if (_req_notify_fd >= 0)
-                ::write(_req_notify_fd, &one, 8);
+            _req_notify_fd = fd;
+            if (fd >= 0)
+                _req_notify_broken.store(false, std::memory_order_relaxed);
         }
-        void notify_resp()
+        void set_resp_notify_fd(int fd)
         {
-            uint64_t one = 1;
-            if (_resp_notify_fd >= 0)
-                ::write(_resp_notify_fd, &one, 8);
+            _resp_notify_fd = fd;
+            if (fd >= 0)
+                _resp_notify_broken.store(false, std::memory_order_relaxed);
         }
 
-        // ====== 缓冲指针（FlatBuffers/Protobuf 零拷贝写入用） ======
+        // 写完数据后通知对端。只由 write_request/write_response/commit 调用；
+        // 调用方不应直接调用，避免同一帧被通知两次。
+        // 返回值只表示唤醒是否送达：帧已经发布，失败不回滚 write_idx。
+        bool notify_req() { return notify_fd(_req_notify_fd, "req", _req_notify_broken); }
+        bool notify_resp() { return notify_fd(_resp_notify_fd, "resp", _resp_notify_broken); }
+
+        // 通知失败计数（EAGAIN 视为已挂起唤醒，不计错误）
+        uint64_t notify_errors() const
+        {
+            return _notify_errors.load(std::memory_order_relaxed);
+        }
+        // 任一方向的通知 fd 已失效（EBADF/EPIPE）：通道不能再可靠唤醒对端
+        bool notify_broken() const
+        {
+            return _req_notify_broken.load(std::memory_order_relaxed) ||
+                   _resp_notify_broken.load(std::memory_order_relaxed);
+        }
+
+        // 缓冲指针（FlatBuffers/Protobuf 零拷贝写入用）
         // 返回可写 body 区 span（空 span = 无可写连续空间），8 字节 frame header 由内部预留
         std::span<char> req_write_ptr();
         std::span<char> resp_write_ptr();
-        void req_commit(size_t body_len, MsgType type);  // 写完提交游标 + write(notify_fd)
+        void req_commit(size_t body_len, MsgType type);  // 写完提交游标 + 恰好一次 notify_req()
         void resp_commit(size_t body_len, MsgType type); // 同上，响应方向
 
-        // ====== 生命周期 ======
+        // 生命周期
         ~ShmChannel();
         bool is_open() const { return _addr != nullptr; }
         // 对端（创建者）是否还活着：ready 仍置位且创建者进程存在。
@@ -189,6 +206,35 @@ namespace lcz_rpc
                              uint64_t &pinned_end, FrameView &view);
         void release_frame_view(ShmRingBuf &ch, uint64_t &pinned_end);
 
+        // eventfd 写入。fd < 0 表示未配置通知（单元测试/单向场景），视为成功。
+        // EAGAIN 说明计数器已非零，对端迟早会醒，也视为成功。
+        // EBADF/EPIPE 标记该方向失效；其他错误只计数。所有失败都不回滚已发布的帧。
+        bool notify_fd(int fd, const char *which, std::atomic<bool> &broken)
+        {
+            if (fd < 0)
+                return true;
+            uint64_t one = 1;
+            for (;;)
+            {
+                ssize_t n = ::write(fd, &one, sizeof(one));
+                if (n == static_cast<ssize_t>(sizeof(one)))
+                    return true;
+                int err = errno;
+                if (n < 0 && err == EINTR)
+                    continue;
+                if (n < 0 && err == EAGAIN)
+                    return true;
+                uint64_t errors =
+                    _notify_errors.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n < 0 && (err == EBADF || err == EPIPE))
+                    broken.store(true, std::memory_order_relaxed);
+                if (errors == 1 || (errors & 1023) == 0)
+                    LCZ_WARN("ShmChannel notify %s failed: fd=%d errno=%d (errors=%lu)",
+                             which, fd, err, static_cast<unsigned long>(errors));
+                return false;
+            }
+        }
+
         // 未释放读视图的帧尾（0 = 无）。只由该方向的消费者线程读写。
         uint64_t _req_pin_end = 0;
         uint64_t _resp_pin_end = 0;
@@ -202,6 +248,9 @@ namespace lcz_rpc
         std::string _name;
         int _req_notify_fd = -1;
         int _resp_notify_fd = -1;
+        std::atomic<uint64_t> _notify_errors{0};
+        std::atomic<bool> _req_notify_broken{false};
+        std::atomic<bool> _resp_notify_broken{false};
         bool _is_creator = false;
     };
 }

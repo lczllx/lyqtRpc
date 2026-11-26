@@ -1,10 +1,7 @@
 #pragma once
-// =============================================================================
 // shm_client_proto.hpp — SHM + Protobuf 零拷贝 Client
-// =============================================================================
 // 写端: req_write_ptr → SerializeToArray 直接进 ring buffer（零拷贝）
 // 读端: read_response_view → ParseFromArray（protobuf 紧凑二进制，直接从 ring 解析）
-// =============================================================================
 
 #include "general/abstract.hpp"
 #include "general/shm_channel.hpp"
@@ -97,6 +94,12 @@ namespace lcz_rpc
                 }
                 return false;
             }
+            // 后台线程已判定对端消失：不再往无人消费的 ring 里写
+            if (_conn && !_conn->connected())
+            {
+                _conn->setLastSendError(RpcError::CONN_CLOSED);
+                return false;
+            }
             // 单帧超过 ring 容量：重试不会变好，直接按配置/载荷错误上报
             if (req->byteSize() + 8 > _channel.req_capacity())
             {
@@ -134,10 +137,10 @@ namespace lcz_rpc
                     }
                     return false;
                 }
-                _channel.notify_req();
+                // write_request 发布成功后已通知一次
                 return true;
             }
-            // req_commit 内部已调 notify_req
+            // req_commit 内部已调 notify_req；调用方不再补通知
             return true;
         }
 

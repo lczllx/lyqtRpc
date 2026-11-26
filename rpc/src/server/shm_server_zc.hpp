@@ -1,7 +1,5 @@
 #pragma once
-// =============================================================================
 // shm_server_zc.hpp — FlatBuffers 零拷贝 SHM Server，worker 线程池
-// =============================================================================
 
 #include "general/abstract.hpp"
 #include "general/shm_channel.hpp"
@@ -41,21 +39,22 @@ namespace lcz_rpc
         void start() override
         {
             _listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-            if (_listen_fd < 0)
+            const int listen_fd = _listen_fd.load();
+            if (listen_fd < 0)
             {
                 LCZ_ERROR("[ShmServerZc] socket failed");
                 return;
             }
             struct timeval tv = {0, 500000};
-            setsockopt(_listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             struct sockaddr_un addr = {};
             addr.sun_family = AF_UNIX;
             strncpy(addr.sun_path, _notify_path.c_str(), sizeof(addr.sun_path) - 1);
             unlink(_notify_path.c_str());
-            if (bind(_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(_listen_fd, _max_clients) < 0)
+            if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(listen_fd, _max_clients) < 0)
             {
                 LCZ_ERROR("[ShmServerZc] bind/listen failed");
-                close(_listen_fd);
+                close_listen_fd(false);
                 return;
             }
 
@@ -83,7 +82,7 @@ namespace lcz_rpc
             int next_id = 0, round_robin = 0;
             while (_running)
             {
-                int conn_fd = accept(_listen_fd, nullptr, nullptr);
+                int conn_fd = accept(listen_fd, nullptr, nullptr);
                 if (conn_fd < 0)
                 {
                     if (!_running)
@@ -137,7 +136,7 @@ namespace lcz_rpc
                     LCZ_ERROR("[ShmServerZc] write_response failed, response dropped, id=%s", msg->rid().c_str());
                     return false;
                 }
-                entry->channel.notify_resp();
+                // write_response 发布成功后已通知一次，调用方不再补 notify
                 return true; });
                 entry->conn = conn;
                 if (_cb_connection)
@@ -152,7 +151,7 @@ namespace lcz_rpc
                 ssize_t __attribute__((unused)) wr = ::write(w->wake_pipe[1], &req_fd, sizeof(req_fd));
                 LCZ_INFO("[ShmServerZc] client %d -> worker %d, shm=%s", next_id - 1, wid, shm_name.c_str());
             }
-            close(_listen_fd);
+            close_listen_fd(false);
             unlink(_notify_path.c_str());
             for (auto &w : _workers)
             {
@@ -169,12 +168,8 @@ namespace lcz_rpc
                 if (w->thread.joinable())
                     w->thread.request_stop();
             }
-            if (_listen_fd >= 0)
-            {
-                shutdown(_listen_fd, SHUT_RDWR);
-                close(_listen_fd);
-                _listen_fd = -1;
-            }
+            // shutdown 唤醒阻塞在 accept() 的线程；exchange 保证只有一个线程 close
+            close_listen_fd(true);
         }
         ~ShmServerZc()
         {
@@ -199,6 +194,17 @@ namespace lcz_rpc
             std::mutex mtx;
             std::unordered_map<int, std::shared_ptr<ClientEntry>> clients;
         };
+
+        // stop() 与 start() 都可能关 listen fd：exchange 让 fd 只有一个关闭方
+        void close_listen_fd(bool wake_accept)
+        {
+            int fd = _listen_fd.exchange(-1);
+            if (fd < 0)
+                return;
+            if (wake_accept)
+                shutdown(fd, SHUT_RDWR);
+            close(fd);
+        }
 
         void workerLoop(std::stop_token token, int id)
         {
@@ -299,7 +305,7 @@ namespace lcz_rpc
         std::string _notify_path, _shm_prefix;
         size_t _req_size, _resp_size;
         int _max_clients, _worker_count;
-        int _listen_fd = -1;
+        std::atomic<int> _listen_fd{-1};
         std::atomic<bool> _running{false};
         std::vector<std::unique_ptr<Worker>> _workers;
     };
