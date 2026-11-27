@@ -237,15 +237,14 @@ namespace lcz_rpc
         // 事件路径和 500ms 兜底路径共用：只由该 client 所属 worker 线程调用
         void drain_requests(const std::shared_ptr<ClientEntry> &entry)
         {
-            ShmChannel::FrameView view;
-            while (entry->channel.read_request_view(view))
+            while (auto lease = entry->channel.try_read_request_view())
             {
-                auto msg = MessageFactory::create(view.type);
+                auto msg = MessageFactory::create(lease->type());
                 // protobuf 的 ParseFromArray 已把字段拷进消息对象，解析完即可解 pin
-                bool ok = msg && msg->unserialize(view.body_view());
+                bool ok = msg && msg->unserialize(lease->body_view());
                 if (ok)
-                    msg->setMsgType(view.type);
-                entry->channel.release_request_view();
+                    msg->setMsgType(lease->type());
+                lease->release();
                 if (ok && _cb_message)
                     _cb_message(entry->conn, msg);
             }

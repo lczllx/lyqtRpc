@@ -187,14 +187,13 @@ namespace lcz_rpc
                     uint64_t val;
                     (void)::read(resp_fd, &val, sizeof(val));
                 }
-                ShmChannel::FrameView view;
-                while (_channel.read_response_view(view))
+                while (auto lease = _channel.try_read_response_view())
                 {
-                    auto msg = MessageFactory::create(view.type);
+                    auto msg = MessageFactory::create(lease->type());
                     // ParseFromArray 已把字段拷进消息对象，解析完即可解 pin
-                    bool ok = msg && msg->unserialize(view.body_view());
-                    if (ok) msg->setMsgType(view.type);
-                    _channel.release_response_view();
+                    bool ok = msg && msg->unserialize(lease->body_view());
+                    if (ok) msg->setMsgType(lease->type());
+                    lease->release();
                     if (ok && _cb_message)
                         _cb_message(_conn, msg);
                 }

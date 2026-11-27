@@ -486,19 +486,60 @@ namespace lcz_rpc
     // 零拷贝读视图
     bool ShmChannel::read_request_view(FrameView &view)
     {
+        if (!_ctrl)
+            return false;
         return read_frame_view(_ctrl->req_channel, _req_data, _req_pin_end, view);
     }
     bool ShmChannel::read_response_view(FrameView &view)
     {
+        if (!_ctrl)
+            return false;
         return read_frame_view(_ctrl->resp_channel, _resp_data, _resp_pin_end, view);
     }
     void ShmChannel::release_request_view()
     {
-        release_frame_view(_ctrl->req_channel, _req_pin_end);
+        release_frame_lease(true);
     }
     void ShmChannel::release_response_view()
     {
-        release_frame_view(_ctrl->resp_channel, _resp_pin_end);
+        release_frame_lease(false);
+    }
+
+    // 一帧的租约：read_frame_view 只记录 pinned_end，lease 析构/release 才推进
+    std::optional<ShmChannel::FrameLease> ShmChannel::try_read_request_view()
+    {
+        if (!_ctrl)
+            return std::nullopt;
+        FrameView view;
+        if (!read_frame_view(_ctrl->req_channel, _req_data, _req_pin_end, view))
+            return std::nullopt;
+        return FrameLease(this, true, view);
+    }
+    std::optional<ShmChannel::FrameLease> ShmChannel::try_read_response_view()
+    {
+        if (!_ctrl)
+            return std::nullopt;
+        FrameView view;
+        if (!read_frame_view(_ctrl->resp_channel, _resp_data, _resp_pin_end, view))
+            return std::nullopt;
+        return FrameLease(this, false, view);
+    }
+
+    void ShmChannel::release_frame_lease(bool is_request)
+    {
+        if (!_ctrl)
+        {
+            // destroy() 已解除映射：只清本地 pin 状态
+            if (is_request)
+                _req_pin_end = 0;
+            else
+                _resp_pin_end = 0;
+            return;
+        }
+        if (is_request)
+            release_frame_view(_ctrl->req_channel, _req_pin_end);
+        else
+            release_frame_view(_ctrl->resp_channel, _resp_pin_end);
     }
 
     // 析构自动清理，防止测试或异常路径泄漏 mmap / fd

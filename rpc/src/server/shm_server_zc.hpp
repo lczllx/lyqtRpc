@@ -214,14 +214,13 @@ namespace lcz_rpc
             // 通知只是唤醒提示，超时轮询也排空一次，避免丢失通知后请求永久挂起
             auto drain_requests = [&](const std::shared_ptr<ClientEntry> &entry)
             {
-                ShmChannel::FrameView view;
-                while (entry->channel.read_request_view(view))
+                while (auto lease = entry->channel.try_read_request_view())
                 {
                     BaseMessage::ptr bm;
-                    if (view.type == MsgType::REQ_RPC_FLAT)
+                    if (lease->type() == MsgType::REQ_RPC_FLAT)
                     {
                         // FlatBuffers 直接映射 ring，不拷贝 body
-                        ShmZcReader reader(view.body);
+                        ShmZcReader reader(lease->body());
                         auto *req = reader.as<fb::RpcRequest>();
                         if (req)
                         {
@@ -243,7 +242,7 @@ namespace lcz_rpc
                         }
                     }
                     // 视图里的字段已拷进消息对象，派发前解 pin，不跨回调占用 ring
-                    entry->channel.release_request_view();
+                    lease->release();
                     if (bm && _cb_message)
                         _cb_message(entry->conn, bm);
                 }

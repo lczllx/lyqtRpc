@@ -198,14 +198,13 @@ namespace lcz_rpc
                     (void)::read(resp_fd, &val, sizeof(val));
                 }
 
-                ShmChannel::FrameView view;
-                while (_channel.read_response_view(view))
+                while (auto lease = _channel.try_read_response_view())
                 {
                     BaseMessage::ptr base_msg;
-                    if (view.type == MsgType::RSP_RPC_FLAT)
+                    if (lease->type() == MsgType::RSP_RPC_FLAT)
                     {
                         // FlatBuffers 直接映射 ring，不拷贝 body
-                        ShmZcReader reader(view.body);
+                        ShmZcReader reader(lease->body());
                         auto *fresp = reader.as<lcz_rpc::fb::RpcResponse>();
                         if (fresp)
                         {
@@ -225,7 +224,7 @@ namespace lcz_rpc
                         }
                     }
                     // 视图里的字段已拷进消息对象，派发前解 pin，不跨回调占用 ring
-                    _channel.release_response_view();
+                    lease->release();
                     if (base_msg && _cb_message)
                         _cb_message(_conn, base_msg);
                 }

@@ -137,6 +137,70 @@ namespace lcz_rpc
         void release_request_view();
         void release_response_view();
 
+        // 一帧的 RAII 租约：acquire 后 read_idx 停在帧起点，析构自动推进。
+        // move-only；不得跨线程使用；destroy() 之后 release 只清本地状态，
+        // 不会再碰已解除映射的 ring。
+        class FrameLease
+        {
+        public:
+            FrameLease(FrameLease &&other) noexcept
+                : _owner(other._owner), _is_request(other._is_request),
+                  _active(other._active), _view(other._view)
+            {
+                other._active = false;
+                other._owner = nullptr;
+            }
+
+            FrameLease &operator=(FrameLease &&other) noexcept
+            {
+                if (this == &other)
+                    return *this;
+                release();
+                _owner = other._owner;
+                _is_request = other._is_request;
+                _active = other._active;
+                _view = other._view;
+                other._active = false;
+                other._owner = nullptr;
+                return *this;
+            }
+
+            ~FrameLease() { release(); }
+
+            // 幂等：推进 read_idx 放行生产者；moved-from/已释放时 no-op
+            void release()
+            {
+                if (_active && _owner)
+                    _owner->release_frame_lease(_is_request);
+                _active = false;
+                _owner = nullptr;
+            }
+
+            explicit operator bool() const { return _active; }
+            std::span<const char> body() const
+            {
+                return _active ? _view.body : std::span<const char>{};
+            }
+            std::string_view body_view() const { return {body().data(), body().size()}; }
+            MsgType type() const { return _view.type; }
+
+        private:
+            friend class ShmChannel;
+
+            FrameLease(ShmChannel *owner, bool is_request, const FrameView &view)
+                : _owner(owner), _is_request(is_request), _active(true), _view(view) {}
+
+            ShmChannel *_owner = nullptr;
+            bool _is_request = false;
+            bool _active = false;
+            FrameView _view;
+        };
+
+        // 成功时 read_idx 停在帧起点，lease 析构/release 才推进。
+        // 上一帧未释放时再次 acquire 返回 nullopt，不会读到同一帧。
+        std::optional<FrameLease> try_read_request_view();
+        std::optional<FrameLease> try_read_response_view();
+
         // 每方向 ring 的容量（字节）；发送前可据此判断单帧是否必然放不下
         size_t req_capacity() const { return _ctrl ? _ctrl->req_channel.data_size : 0; }
         size_t resp_capacity() const { return _ctrl ? _ctrl->resp_channel.data_size : 0; }
@@ -302,6 +366,8 @@ namespace lcz_rpc
         bool read_frame_view(ShmRingBuf &ch, char *data_base,
                              uint64_t &pinned_end, FrameView &view);
         void release_frame_view(ShmRingBuf &ch, uint64_t &pinned_end);
+        // 按方向释放 pin；destroy() 之后只清本地状态
+        void release_frame_lease(bool is_request);
 
         // eventfd 写入。fd < 0 表示未配置通知（单元测试/单向场景），视为成功。
         // EAGAIN 说明计数器已非零，对端迟早会醒，也视为成功。

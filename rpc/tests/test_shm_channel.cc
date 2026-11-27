@@ -1,7 +1,8 @@
 // test_shm_channel.cc — 共享内存 Transport 单测
 // 总测什么：create/open 生命周期、单帧读写往返、双通道不串扰、
 //           跳过帧边界 wrap、大消息、空读返回 false、反复销毁重建不残留、
-//           零拷贝读视图（pin/release、生产者不覆盖、帧头损坏拒绝前进）。
+//           零拷贝读视图（pin/release、生产者不覆盖、帧头损坏拒绝前进）、
+//           预留/提交、通知职责、RAII FrameLease（析构/双 release/move/异常）。
 // 不测什么：跨进程 / 多线程内存序（见 test_shm_memory_order.cc），
 //           真实进程崩溃 / 半写 / 满环 BACKOFF / notify 丢失（见 test_shm_fault.cc）。
 
@@ -18,6 +19,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <stdexcept>
 
 #include "src/general/shm_channel.hpp"
 #include "src/server/shm_server.hpp"
@@ -1218,6 +1220,196 @@ TEST_F(ShmChannelTest, ProtoServerDrainsWithoutNotify) {
     server_thread.join();
     ch.destroy();
     unlink(notify_path.c_str());
+}
+
+// 10. FrameLease：一帧的 RAII 租约
+// acquire 后 read_idx 停在帧起点；析构/release 才推进；重复 release 不重复推进
+
+// 不显式 release，析构自动放行：下一帧可读，且生产者不被永久 pin 住
+TEST_F(ShmChannelTest, FrameLeaseDestructorReleases)
+{
+    const std::string name = "/test_shm_lease_dtor";
+    shm_unlink(name.c_str());
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 4096, 4096));
+    ASSERT_TRUE(ch.write_request("first", MsgType::REQ_RPC_PROTO));
+    ASSERT_TRUE(ch.write_request("second", MsgType::REQ_RPC));
+
+    {
+        auto lease = ch.try_read_request_view();
+        ASSERT_TRUE(lease);
+        EXPECT_EQ(std::string(lease->body().data(), lease->body().size()), "first");
+        EXPECT_EQ(lease->type(), MsgType::REQ_RPC_PROTO);
+        // 作用域结束：析构必须推进 read_idx
+    }
+
+    auto lease = ch.try_read_request_view();
+    ASSERT_TRUE(lease);
+    EXPECT_EQ(std::string(lease->body().data(), lease->body().size()), "second");
+    EXPECT_EQ(lease->type(), MsgType::REQ_RPC);
+    lease->release();
+    EXPECT_FALSE(ch.try_read_request_view());
+
+    ch.destroy();
+    shm_unlink(name.c_str());
+}
+
+// 重复 release 是 no-op：不能把 read_idx 推进两次而跳过下一帧
+TEST_F(ShmChannelTest, FrameLeaseDoubleReleaseIsNoOp)
+{
+    const std::string name = "/test_shm_lease_double";
+    shm_unlink(name.c_str());
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 4096, 4096));
+    ASSERT_TRUE(ch.write_request("first", MsgType::REQ_RPC_PROTO));
+
+    auto lease = ch.try_read_request_view();
+    ASSERT_TRUE(lease);
+    lease->release();
+    lease->release(); // 第二次必须 no-op
+    EXPECT_FALSE(static_cast<bool>(*lease));
+
+    // ring 里没有第二帧；double release 若推进了 read_idx，下一帧会被跳过
+    EXPECT_FALSE(ch.try_read_request_view());
+    ASSERT_TRUE(ch.write_request("second", MsgType::REQ_RPC_PROTO));
+    auto next = ch.try_read_request_view();
+    ASSERT_TRUE(next);
+    EXPECT_EQ(std::string(next->body().data(), next->body().size()), "second");
+    next->release();
+
+    ch.destroy();
+    shm_unlink(name.c_str());
+}
+
+// move 之后所有权转移：moved-from 析构不能解 pin，moved-to 负责释放
+TEST_F(ShmChannelTest, FrameLeaseMoveTransfersOwnership)
+{
+    const std::string name = "/test_shm_lease_move";
+    shm_unlink(name.c_str());
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 256, 256));
+
+    // 三帧各 68 字节（8B 头 + 60B body）；消费第一帧后 lease 第二帧，
+    // 此时写位置在 204、读位置在 68，剩余空间 120 字节。
+    const std::string filler(60, 'f');
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(ch.write_request(filler, MsgType::REQ_RPC_PROTO));
+    std::string body;
+    MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+
+    std::optional<ShmChannel::FrameLease> original = ch.try_read_request_view();
+    ASSERT_TRUE(original);
+
+    std::optional<ShmChannel::FrameLease> leased;
+    leased = std::move(original);
+    original.reset(); // moved-from 析构：不得释放 lease
+    ASSERT_TRUE(leased);
+    EXPECT_FALSE(original);
+
+    // 仍被 leased pin 住：130 字节的帧放不下（前向 52、回绕 68 都不够）
+    EXPECT_FALSE(ch.write_request(std::string(122, 'x'), MsgType::REQ_RPC_PROTO, 0));
+
+    leased.reset(); // 析构释放后生产者才能继续
+    EXPECT_TRUE(ch.write_request(std::string(122, 'x'), MsgType::REQ_RPC_PROTO, 0));
+
+    ch.destroy();
+    shm_unlink(name.c_str());
+}
+
+// 未释放前再次 acquire：必须返回空，不能把同一帧再读一遍
+TEST_F(ShmChannelTest, FrameLeaseHeldBlocksSecondAcquire)
+{
+    const std::string name = "/test_shm_lease_pinned";
+    shm_unlink(name.c_str());
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 4096, 4096));
+    ASSERT_TRUE(ch.write_request("only", MsgType::REQ_RPC_PROTO));
+
+    auto lease = ch.try_read_request_view();
+    ASSERT_TRUE(lease);
+    EXPECT_FALSE(ch.try_read_request_view());
+
+    lease->release();
+    EXPECT_FALSE(ch.try_read_request_view()); // 环里本来就只有一帧
+
+    ch.destroy();
+    shm_unlink(name.c_str());
+}
+
+// destroy() 之后 release：只清本地状态，不碰已解除映射的 ring
+TEST_F(ShmChannelTest, FrameLeaseReleaseAfterDestroyDoesNotCrash)
+{
+    const std::string name = "/test_shm_lease_destroy";
+    shm_unlink(name.c_str());
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 4096, 4096));
+    ASSERT_TRUE(ch.write_request("x", MsgType::REQ_RPC_PROTO));
+
+    auto lease = ch.try_read_request_view();
+    ASSERT_TRUE(lease);
+    ch.destroy();
+    lease->release();
+    EXPECT_FALSE(static_cast<bool>(*lease));
+    EXPECT_FALSE(ch.is_open());
+
+    shm_unlink(name.c_str());
+}
+
+// acquire 与释放之间的异常必须由析构兜底，不能把 ring 永久 pin 住
+TEST_F(ShmChannelTest, FrameLeaseReleasesOnException)
+{
+    const std::string name = "/test_shm_lease_exception";
+    shm_unlink(name.c_str());
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 4096, 4096));
+    ASSERT_TRUE(ch.write_request("first", MsgType::REQ_RPC_PROTO));
+    ASSERT_TRUE(ch.write_request("second", MsgType::REQ_RPC_PROTO));
+
+    try
+    {
+        auto lease = ch.try_read_request_view();
+        ASSERT_TRUE(lease);
+        throw std::runtime_error("handler failed");
+    }
+    catch (const std::runtime_error &)
+    {
+    }
+
+    auto next = ch.try_read_request_view();
+    ASSERT_TRUE(next);
+    EXPECT_EQ(std::string(next->body().data(), next->body().size()), "second");
+    next->release();
+
+    ch.destroy();
+    shm_unlink(name.c_str());
+}
+
+// 环尾跳过之后 acquire：body 连续，跳过帧不会被当成数据
+TEST_F(ShmChannelTest, FrameLeaseSkipsTailAndWraps)
+{
+    const std::string name = "/test_shm_lease_wrap";
+    shm_unlink(name.c_str());
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 128, 128));
+
+    // 108 字节帧把写位置推到接近环尾，下一帧只能跳过尾部从 0 开始
+    std::string big(100, 'B');
+    ASSERT_TRUE(ch.write_request(big, MsgType::REQ_RPC_PROTO));
+    std::string body;
+    MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+    ASSERT_EQ(body, big);
+
+    ASSERT_TRUE(ch.write_request("wrapped-after-skip", MsgType::REQ_RPC_PROTO));
+    auto lease = ch.try_read_request_view();
+    ASSERT_TRUE(lease);
+    EXPECT_EQ(std::string(lease->body().data(), lease->body().size()), "wrapped-after-skip");
+    EXPECT_EQ(lease->body().size(), std::string("wrapped-after-skip").size());
+    lease->release();
+
+    ch.destroy();
+    shm_unlink(name.c_str());
 }
 
 // 默认段大小从 64MB 降到 8MB（按 64 客户端算，单方向常驻页从 4GB 降到 512MB）
