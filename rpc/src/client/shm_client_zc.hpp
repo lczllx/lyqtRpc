@@ -17,6 +17,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <cstdlib>
+#include <exception>
+#include <functional>
+#include <span>
+#include <string_view>
 #include <thread>
 #include <atomic>
 #include <stop_token>
@@ -82,15 +86,13 @@ namespace lcz_rpc
             LCZ_INFO("[ShmClientZc] connected, shm=%s", _shm_name.c_str());
         }
 
-        bool send(const BaseMessage::ptr &msg) override
+        // 发送一个 FlatBuffers 请求：params 为原始字节，不做 JSON 序列化/校验。
+        // 与 send() 共用同一条写路径（ring 内直接构建 + 堆 builder 回退），
+        // 并发契约也与 send() 相同：多线程调用由通道写锁串行化。
+        bool send_flat(std::string_view id, std::string_view method,
+                       std::string_view trace_id, std::string_view span_id,
+                       std::span<const uint8_t> params)
         {
-            auto req = std::dynamic_pointer_cast<RpcRequest>(msg);
-            if (!req)
-            {
-                if (_conn)
-                    _conn->setLastSendError(RpcError::SERVICE_ERROR);
-                return false;
-            }
             if (!_channel.is_open())
             {
                 if (_conn)
@@ -107,26 +109,22 @@ namespace lcz_rpc
                 return false;
             }
 
-            std::string params_json;
-            JSON::serialize(req->params(), params_json);
-            auto build_request = [&req, &params_json](flatbuffers::FlatBufferBuilder &builder)
+            auto build_request = [&](flatbuffers::FlatBufferBuilder &builder)
             {
-                auto id = builder.CreateString(req->rid());
-                auto method = builder.CreateString(req->method());
-                auto trace_id = builder.CreateString(req->trace_id());
-                auto span_id = builder.CreateString(req->span_id());
-                auto params_vec = builder.CreateVector(
-                    reinterpret_cast<const uint8_t *>(params_json.data()), params_json.size());
-                builder.Finish(fb::CreateRpcRequest(builder, id, method, trace_id, span_id, params_vec));
+                auto fid = flat_create_string(builder, id);
+                auto fmethod = flat_create_string(builder, method);
+                auto ftrace = flat_create_string(builder, trace_id);
+                auto fspan = flat_create_string(builder, span_id);
+                auto fparams = flat_create_bytes(builder, params);
+                builder.Finish(fb::CreateRpcRequest(builder, fid, fmethod, ftrace, fspan, fparams));
             };
 
             // 4a 快路径：FlatBuffers 直接构建在 ring 预留区内，payload 0 拷贝。
             // builder 反向构建留下 prefix 空隙，由 commit_at 写成 PAD 帧。
             // 上界放不进 ring 时跳过；分配越界或 prefix 非法时 abort 预留，
             // 下面回退到堆 builder + write_request，不发布半帧。
-            const size_t bound = flat_request_bound(
-                req->rid().size(), req->method().size(), req->trace_id().size(),
-                req->span_id().size(), params_json.size());
+            const size_t bound = flat_request_bound(id.size(), method.size(), trace_id.size(),
+                                                    span_id.size(), params.size());
             if (_direct_write && bound + 16 + 8 <= _channel.req_capacity())
             {
                 auto res = _channel.reserve_request(bound + 16, _write_wait_ms);
@@ -206,6 +204,32 @@ namespace lcz_rpc
             return true;
         }
 
+        bool send(const BaseMessage::ptr &msg) override
+        {
+            auto req = std::dynamic_pointer_cast<RpcRequest>(msg);
+            if (!req)
+            {
+                if (_conn)
+                    _conn->setLastSendError(RpcError::SERVICE_ERROR);
+                return false;
+            }
+            std::string params_json;
+            JSON::serialize(req->params(), params_json);
+            return send_flat(req->rid(), req->method(), req->trace_id(), req->span_id(),
+                             std::span<const uint8_t>(
+                                 reinterpret_cast<const uint8_t *>(params_json.data()),
+                                 params_json.size()));
+        }
+
+        // 设置后，RSP_RPC_FLAT 直接映射成 fb::RpcResponse 交给回调，不构造
+        // RpcResponse、不做 JSON 反序列化。视图只在回调期间有效，必须同步消费。
+        // 必须在 connect() 之前设置。
+        using FlatResponseHandler = std::function<void(const fb::RpcResponse &resp)>;
+        void setFlatResponseHandler(FlatResponseHandler handler)
+        {
+            _flat_response_handler = std::move(handler);
+        }
+
         void shutdown() override
         {
             _worker.request_stop();
@@ -253,6 +277,31 @@ namespace lcz_rpc
 
                 while (auto lease = _channel.try_read_response_view())
                 {
+                    if (lease->type() == MsgType::RSP_RPC_FLAT && _flat_response_handler)
+                    {
+                        // 专用零拷贝路径：响应视图直接交给回调，不构造消息对象
+                        ShmZcReader reader(lease->body());
+                        auto *fresp = reader.as<lcz_rpc::fb::RpcResponse>();
+                        if (fresp)
+                        {
+                            try
+                            {
+                                _flat_response_handler(*fresp);
+                            }
+                            catch (const std::exception &e)
+                            {
+                                LCZ_ERROR("[ShmClientZc] flat response handler threw: %s", e.what());
+                            }
+                            catch (...)
+                            {
+                                LCZ_ERROR("[ShmClientZc] flat response handler threw an unknown exception");
+                            }
+                        }
+                        // 回调同步消费完视图，解 pin 再处理下一帧
+                        lease->release();
+                        continue;
+                    }
+
                     BaseMessage::ptr base_msg;
                     if (lease->type() == MsgType::RSP_RPC_FLAT)
                     {
@@ -294,6 +343,7 @@ namespace lcz_rpc
         std::jthread _worker;
         int _write_wait_ms = SHM_REQUEST_WAIT_MS; // ring 满时的有界等待预算（LCZ_SHM_WRITE_WAIT_MS 可覆盖）
         bool _direct_write = true;                // LCZ_SHM_DISABLE_DIRECT_WRITE=1 时强制走堆 builder 回退
+        FlatResponseHandler _flat_response_handler; // 设置后 RSP_RPC_FLAT 走专用零拷贝路径
     };
 
 } // namespace lcz_rpc

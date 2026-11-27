@@ -92,6 +92,21 @@ namespace lcz_rpc
         return 64 + str(id_len) + (flat_align4(result_len) + 8);
     }
 
+    // 空的 std::string_view / std::span 的 data() 可能是 nullptr；FlatBuffers 内部
+    // 按长度 memcpy，即使长度为 0 也不该把空指针交给它。这里统一换成合法空地址。
+    inline flatbuffers::Offset<flatbuffers::String>
+    flat_create_string(flatbuffers::FlatBufferBuilder &builder, std::string_view s)
+    {
+        return s.empty() ? builder.CreateString("") : builder.CreateString(s.data(), s.size());
+    }
+
+    inline flatbuffers::Offset<flatbuffers::Vector<uint8_t>>
+    flat_create_bytes(flatbuffers::FlatBufferBuilder &builder, std::span<const uint8_t> bytes)
+    {
+        static const uint8_t empty = 0;
+        return builder.CreateVector(bytes.empty() ? &empty : bytes.data(), bytes.size());
+    }
+
     // 调试开关：LCZ_SHM_DISABLE_DIRECT_WRITE=1 时跳过 ring 内直接构建，强制走
     // 堆 builder 回退路径。直接写只在“上界放不下 / 构建越界”时回退，正常流量
     // 难以稳定命中；该开关让回退路径可被确定性覆盖与对比（与 LCZ_SHM_WRITE_WAIT_MS
@@ -155,6 +170,12 @@ namespace lcz_rpc
         static std::string strval(const flatbuffers::String *s)
         {
             return s ? s->str() : std::string();
+        }
+
+        // 零拷贝视图：指向 ring 内的字节，随租约失效，不得保存
+        static std::string_view strview(const flatbuffers::String *s)
+        {
+            return s ? std::string_view(s->c_str(), s->size()) : std::string_view();
         }
 
     private:

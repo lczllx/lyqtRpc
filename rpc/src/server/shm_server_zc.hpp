@@ -14,6 +14,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <atomic>
+#include <exception>
+#include <functional>
+#include <span>
+#include <string_view>
 #include <thread>
 #include <stop_token>
 #include <vector>
@@ -23,8 +27,107 @@
 namespace lcz_rpc
 {
 
+    // 响应构建与发布：JSON 桥接和 FlatResponseWriter 共用同一条写路径。
+    // 成功返回 true；环满/超长/构建 OOM 时返回 false，且不发布半帧。
+    inline bool flat_send_response(ShmChannel &channel, bool direct_write, int wait_ms,
+                                   std::string_view id, int rcode,
+                                   std::span<const uint8_t> result)
+    {
+        auto build_response = [&](flatbuffers::FlatBufferBuilder &builder)
+        {
+            auto fid = flat_create_string(builder, id);
+            auto rv = flat_create_bytes(builder, result);
+            builder.Finish(fb::CreateRpcResponse(builder, fid, rcode, rv));
+        };
+
+        // 4a 快路径：响应直接构建在响应 ring 的预留区内（0 拷贝），
+        // 反向构建留下的 prefix 空隙由 commit_at 写成 PAD 帧。
+        // 分配越界/prefix 非法时 abort 预留，回退到堆 builder + write_response。
+        const size_t bound = flat_response_bound(id.size(), result.size());
+        if (direct_write && bound + 16 + 8 <= channel.resp_capacity())
+        {
+            auto res = channel.reserve_response(bound + 16, wait_ms);
+            if (res)
+            {
+                try
+                {
+                    std::span<char> body_span = res->body();
+                    std::span<char> arena_span = flat_arena(body_span);
+                    if (arena_span.empty())
+                        throw std::bad_alloc{};
+                    RingBufAllocator alloc(arena_span);
+                    flatbuffers::FlatBufferBuilder builder(arena_span.size(), &alloc, false, 8);
+                    build_response(builder);
+                    size_t size = builder.GetSize();
+                    size_t prefix = static_cast<size_t>(
+                        builder.GetBufferPointer() -
+                        reinterpret_cast<const uint8_t *>(body_span.data()));
+                    if (res->commit_at(prefix, size, MsgType::RSP_RPC_FLAT))
+                        return true; // 发布 + 通知已由 commit_at 完成
+                }
+                catch (const std::bad_alloc &)
+                {
+                    // 上界估小或预留区不足：res 析构时 abort，回退堆 builder
+                }
+            }
+        }
+
+        flatbuffers::FlatBufferBuilder builder(256);
+        build_response(builder);
+        std::string body(reinterpret_cast<const char *>(builder.GetBufferPointer()),
+                         builder.GetSize());
+        return channel.write_response(body, MsgType::RSP_RPC_FLAT, wait_ms);
+    }
+
+    // FlatHandler 的响应写口：只保存 view，send() 时才构建并发布。
+    // 生命周期：handler 返回前必须 send()；set_* 传入的内存在 send() 前有效，
+    // 通常是 ring 视图或 handler 自己的栈/临时对象。
+    class FlatResponseWriter
+    {
+    public:
+        FlatResponseWriter(ShmChannel &channel, bool direct_write,
+                           int wait_ms = SHM_RESPONSE_WAIT_MS)
+            : _channel(channel), _direct_write(direct_write), _wait_ms(wait_ms) {}
+
+        void set_id(std::string_view id) { _id = id; }
+        void set_rcode(int rcode) { _rcode = rcode; }
+        void set_result(std::span<const uint8_t> bytes) { _result = bytes; }
+
+        // 只发送一次：重复调用返回 false。返回值是发布结果，sent() 表示"已尝试"。
+        bool send()
+        {
+            if (_sent)
+                return false;
+            _sent = true;
+            _ok = flat_send_response(_channel, _direct_write, _wait_ms, _id, _rcode, _result);
+            return _ok;
+        }
+
+        bool sent() const { return _sent; }
+        bool ok() const { return _ok; }
+
+    private:
+        ShmChannel &_channel;
+        bool _direct_write;
+        int _wait_ms;
+        std::string_view _id;
+        int _rcode = static_cast<int>(RespCode::SUCCESS);
+        std::span<const uint8_t> _result;
+        bool _sent = false;
+        bool _ok = false;
+    };
+
     class ShmServerZc : public BaseServer
     {
+    public:
+        using FlatHandler = std::function<void(const fb::RpcRequest &req,
+                                               FlatResponseWriter &resp)>;
+
+        // 设置后，所有 REQ_RPC_FLAT 请求走此回调：请求视图在 handler 返回前有效，
+        // handler 必须同步消费并调用 resp.send()；未 send 视为失败，服务端回
+        // INTERNAL_ERROR 空响应。必须在 start() 之前设置。
+        void setFlatHandler(FlatHandler handler) { _flat_handler = std::move(handler); }
+
     public:
         ShmServerZc(const std::string &notify_path = "lcz_shm_zc_notify",
                     const std::string &shm_prefix = "lcz_shm_zc",
@@ -125,57 +228,18 @@ namespace lcz_rpc
                 if (!resp) return false;
                 std::string result_json;
                 JSON::serialize(resp->result(), result_json);
-                auto build_response = [&resp, &result_json](flatbuffers::FlatBufferBuilder &builder)
+                if (!flat_send_response(
+                        entry->channel, direct_write, SHM_RESPONSE_WAIT_MS,
+                        resp->rid(), static_cast<int>(resp->rcode()),
+                        std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t *>(result_json.data()),
+                            result_json.size())))
                 {
-                    auto id = builder.CreateString(resp->rid());
-                    int rcode = static_cast<int>(resp->rcode());
-                    auto rv = builder.CreateVector(
-                        reinterpret_cast<const uint8_t*>(result_json.data()), result_json.size());
-                    builder.Finish(fb::CreateRpcResponse(builder, id, rcode, rv));
-                };
-
-                // 4a 快路径：响应直接构建在响应 ring 的预留区内（0 拷贝），
-                // 反向构建留下的 prefix 空隙由 commit_at 写成 PAD 帧。
-                // 分配越界/prefix 非法时 abort 预留，回退到堆 builder + write_response。
-                const size_t bound = flat_response_bound(resp->rid().size(), result_json.size());
-                if (direct_write && bound + 16 + 8 <= entry->channel.resp_capacity())
-                {
-                    auto res = entry->channel.reserve_response(bound + 16, SHM_RESPONSE_WAIT_MS);
-                    if (res)
-                    {
-                        try
-                        {
-                            std::span<char> body_span = res->body();
-                            std::span<char> arena_span = flat_arena(body_span);
-                            if (arena_span.empty())
-                                throw std::bad_alloc{};
-                            RingBufAllocator alloc(arena_span);
-                            flatbuffers::FlatBufferBuilder builder(arena_span.size(), &alloc, false, 8);
-                            build_response(builder);
-                            size_t size = builder.GetSize();
-                            size_t prefix = static_cast<size_t>(
-                                builder.GetBufferPointer() -
-                                reinterpret_cast<const uint8_t *>(body_span.data()));
-                            if (res->commit_at(prefix, size, MsgType::RSP_RPC_FLAT))
-                                return true; // 发布 + 通知已由 commit_at 完成
-                        }
-                        catch (const std::bad_alloc &)
-                        {
-                            // 上界估小或预留区不足：res 析构时 abort，回退堆 builder
-                        }
-                    }
-                }
-
-                flatbuffers::FlatBufferBuilder builder(256);
-                build_response(builder);
-                std::string body(reinterpret_cast<const char*>(builder.GetBufferPointer()),
-                                 builder.GetSize());
-                if (!entry->channel.write_response(body, MsgType::RSP_RPC_FLAT))
-                {
-                    LCZ_ERROR("[ShmServerZc] write_response failed, response dropped, id=%s", msg->rid().c_str());
+                    LCZ_ERROR("[ShmServerZc] response send failed, response dropped, id=%s",
+                              msg->rid().c_str());
                     return false;
                 }
-                // write_response 发布成功后已通知一次，调用方不再补 notify
+                // 发布成功后已通知一次，调用方不再补 notify
                 return true; });
                 entry->conn = conn;
                 if (_cb_connection)
@@ -255,6 +319,44 @@ namespace lcz_rpc
             {
                 while (auto lease = entry->channel.try_read_request_view())
                 {
+                    if (lease->type() == MsgType::REQ_RPC_FLAT && _flat_handler)
+                    {
+                        // 专用零拷贝路径：请求视图直接交给业务，不构造 RpcRequest、
+                        // 不做 JSON 反序列化；响应由 handler 通过 writer 发布。
+                        ShmZcReader reader(lease->body());
+                        auto *req = reader.as<fb::RpcRequest>();
+                        if (req)
+                        {
+                            const std::string_view id = ShmZcReader::strview(req->id());
+                            FlatResponseWriter writer(entry->channel, _direct_write);
+                            writer.set_id(id);
+                            try
+                            {
+                                _flat_handler(*req, writer);
+                            }
+                            catch (const std::exception &e)
+                            {
+                                LCZ_ERROR("[ShmServerZc] flat handler threw: %s", e.what());
+                            }
+                            catch (...)
+                            {
+                                LCZ_ERROR("[ShmServerZc] flat handler threw an unknown exception");
+                            }
+                            if (!writer.sent())
+                            {
+                                // 业务没有回复：回一个可归因的错误响应，避免客户端永久等待
+                                writer.set_rcode(static_cast<int>(RespCode::INTERNAL_ERROR));
+                                writer.set_result({});
+                                if (!writer.send())
+                                    LCZ_ERROR("[ShmServerZc] flat error response dropped, id=%.*s",
+                                              static_cast<int>(id.size()), id.data());
+                            }
+                        }
+                        // handler 已同步消费完视图，解 pin 再处理下一帧
+                        lease->release();
+                        continue;
+                    }
+
                     BaseMessage::ptr bm;
                     if (lease->type() == MsgType::REQ_RPC_FLAT)
                     {
@@ -344,6 +446,7 @@ namespace lcz_rpc
         size_t _req_size, _resp_size;
         int _max_clients, _worker_count;
         bool _direct_write = true; // LCZ_SHM_DISABLE_DIRECT_WRITE=1 时强制走堆 builder 回退
+        FlatHandler _flat_handler; // 设置后 REQ_RPC_FLAT 走专用零拷贝路径（start 前设置）
         std::atomic<int> _listen_fd{-1};
         std::atomic<bool> _running{false};
         std::vector<std::unique_ptr<Worker>> _workers;
