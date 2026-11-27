@@ -30,8 +30,8 @@ namespace lcz_rpc
         void setSender(Sender s) { _sender = std::move(s); }
         void setName(std::string_view n) { _name = std::string(n); }
 
-        // ====== BaseConnection 接口 ======
-        // Router 处理完业务调 conn->send(resp)，最终走到 _sender → 写 ring buffer
+        // Router 处理完业务调 conn->send(resp)，最终走到 _sender → 写 ring buffer。
+        // 多个线程并发调 send 是安全的：写方向由 ShmChannel 的写锁串行化。
         bool send(const BaseMessage::ptr &msg) override
         {
             return _sender ? _sender(msg) : false;

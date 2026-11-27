@@ -1,0 +1,245 @@
+// test_shm_concurrency.cc — 一个通道/一个 client 上的多线程发送契约
+// 测什么：
+//   1. 同一 ShmChannel 的请求方向被 N 个线程并发写、单消费者校验：
+//      不丢帧、不撕裂、同一写者的帧保持发送顺序。
+//   2. 一个 ShmClientProto 被 N 个线程并发 send，服务端 echo，
+//      客户端按 rid 收齐 N*M 条响应且 body 回显正确。
+// 说明：写方向靠通道内的方向写锁串行化，跨进程仍是 SPSC；读方向仍是单消费者。
+// 多线程用例应同时在 TSan 构建下跑（build-tsan），跨进程内存序见 test_shm_memory_order.cc。
+
+#include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+#include <unistd.h>
+
+#include "src/general/shm_channel.hpp"
+#include "src/general/message.hpp"
+#include "src/client/shm_client_proto.hpp"
+#include "src/server/shm_server_proto.hpp"
+
+using lcz_rpc::MsgType;
+using lcz_rpc::ShmChannel;
+
+namespace
+{
+    // body = "<tid>:<seq>:" + 24 个由 (tid,seq) 决定的字节，用于发现撕裂/串帧
+    constexpr size_t kPayload = 24;
+
+    std::string make_body(int tid, int seq)
+    {
+        std::string body = std::to_string(tid) + ":" + std::to_string(seq) + ":";
+        body.append(kPayload, static_cast<char>((tid * 37 + seq) & 0xFF));
+        return body;
+    }
+
+    // 解析并校验 make_body 的格式；不符合返回 false，tid/seq 只有成功时有效
+    bool parse_body(const std::string &body, int &tid, int &seq)
+    {
+        size_t p1 = body.find(':');
+        if (p1 == std::string::npos)
+            return false;
+        size_t p2 = body.find(':', p1 + 1);
+        if (p2 == std::string::npos)
+            return false;
+        tid = std::atoi(body.substr(0, p1).c_str());
+        seq = std::atoi(body.substr(p1 + 1, p2 - p1 - 1).c_str());
+        return body == make_body(tid, seq);
+    }
+
+    std::string notify_path(const char *tag)
+    {
+        return "/tmp/lcz_conc_notify_" + std::string(tag) + "_" + std::to_string(getpid());
+    }
+
+    std::string shm_name(const char *tag)
+    {
+        return "/lcz_conc_" + std::string(tag) + "_" + std::to_string(getpid());
+    }
+}
+
+// 1. 同一通道多线程写：写锁串行化后每一帧完整且只出现一次
+TEST(ShmConcurrencyTest, ConcurrentWritersDoNotTearOrLoseFrames)
+{
+    const std::string name = shm_name("channel");
+    shm_unlink(name.c_str());
+
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 16 * 1024, 16 * 1024));
+
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 200;
+    constexpr int kTotal = kThreads * kPerThread;
+
+    // ring 只有 16KB，强行制造环满等待和环尾跳过，让并发窗口更大。
+    // 生产者共用一个截止时间：写路径一旦被并发破坏，环可能永远排不空，
+    // 不能靠单次调用的等待预算把测试拖成小时级（变异检查时实际踩到过）。
+    const auto producer_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::atomic<int> write_failures{0};
+    std::vector<std::thread> producers;
+    producers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t)
+    {
+        producers.emplace_back([&ch, &write_failures, producer_deadline, t]
+                               {
+            for (int seq = 0; seq < kPerThread; ++seq)
+            {
+                if (std::chrono::steady_clock::now() >= producer_deadline)
+                {
+                    write_failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                if (!ch.write_request(make_body(t, seq), MsgType::REQ_RPC_PROTO, 500))
+                    write_failures.fetch_add(1, std::memory_order_relaxed);
+            } });
+    }
+
+    int corrupt = 0;
+    int duplicate = 0;
+    int out_of_order = 0;
+    std::set<std::pair<int, int>> seen;
+    std::vector<int> last_seq(kThreads, -1);
+
+    std::thread consumer([&]
+                         {
+        std::string body;
+        MsgType type;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (static_cast<int>(seen.size()) < kTotal &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            if (!ch.read_request(body, type))
+            {
+                std::this_thread::yield();
+                continue;
+            }
+            int tid = -1, seq = -1;
+            if (type != MsgType::REQ_RPC_PROTO || !parse_body(body, tid, seq) ||
+                tid < 0 || tid >= kThreads || seq < 0 || seq >= kPerThread)
+            {
+                ++corrupt;
+                continue;
+            }
+            // 同一写者的帧必须按 seq 递增出现：写锁不能让后发的帧插到前面
+            if (seq <= last_seq[tid])
+                ++out_of_order;
+            last_seq[tid] = seq;
+            if (!seen.emplace(tid, seq).second)
+                ++duplicate;
+        } });
+
+    for (auto &p : producers)
+        p.join();
+    consumer.join();
+
+    EXPECT_EQ(write_failures.load(), 0) << "write_request failed before the producer deadline";
+    EXPECT_EQ(corrupt, 0) << "torn or malformed frames";
+    EXPECT_EQ(duplicate, 0) << "same (tid, seq) observed twice";
+    EXPECT_EQ(out_of_order, 0) << "frames of one writer arrived out of order";
+    EXPECT_EQ(static_cast<int>(seen.size()), kTotal) << "frames missing";
+
+    ch.destroy();
+    shm_unlink(name.c_str());
+}
+
+// 2. 一个 client 多线程 send：服务端 echo，客户端按 rid 收齐所有响应
+TEST(ShmConcurrencyTest, OneClientMultiThreadSendReceivesAllResponses)
+{
+    const std::string path = notify_path("proto");
+    const std::string shm_prefix = "lcz_conc_proto_shm_" + std::to_string(getpid());
+    unlink(path.c_str());
+
+    lcz_rpc::ShmServerProto server(path, shm_prefix, 256 * 1024, 256 * 1024, 16, 1);
+    server.setMessageCallback([](const lcz_rpc::BaseConnection::ptr &conn,
+                                 lcz_rpc::BaseMessage::ptr &msg)
+                              {
+        auto req = std::dynamic_pointer_cast<lcz_rpc::ProtoRpcRequest>(msg);
+        if (!req)
+            return;
+        auto resp = lcz_rpc::MessageFactory::create<lcz_rpc::ProtoRpcResponse>();
+        resp->setId(req->rid());
+        resp->setRcode(lcz_rpc::RespCode::SUCCESS);
+        resp->setBody(req->body());
+        conn->send(resp); });
+
+    std::thread server_thread([&]
+                              { server.start(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::set<std::string> received;
+    std::atomic<int> bad_echo{0};
+
+    lcz_rpc::ShmClientProto client(path);
+    client.setMessageCallback([&](const lcz_rpc::BaseConnection::ptr &,
+                                  lcz_rpc::BaseMessage::ptr &msg)
+                              {
+        auto resp = std::dynamic_pointer_cast<lcz_rpc::ProtoRpcResponse>(msg);
+        if (!resp)
+            return;
+        // rid 形如 "t<tid>-<seq>"，body 应原样回显
+        int tid = -1, seq = -1;
+        std::string rid = resp->rid();
+        size_t dash = rid.find('-');
+        if (dash == std::string::npos || !parse_body(resp->body(), tid, seq) ||
+            rid != "t" + std::to_string(tid) + "-" + std::to_string(seq))
+        {
+            bad_echo.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mtx);
+        received.insert(rid);
+        cv.notify_all(); });
+
+    client.connect();
+    ASSERT_TRUE(client.connected());
+
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 100;
+    constexpr int kTotal = kThreads * kPerThread;
+
+    std::atomic<int> send_failures{0};
+    std::vector<std::thread> senders;
+    senders.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t)
+    {
+        senders.emplace_back([&, t]
+                             {
+            for (int seq = 0; seq < kPerThread; ++seq)
+            {
+                auto req = lcz_rpc::MessageFactory::create<lcz_rpc::ProtoRpcRequest>();
+                req->setId("t" + std::to_string(t) + "-" + std::to_string(seq));
+                req->setMethod("echo");
+                req->setBody(make_body(t, seq));
+                if (!client.send(req))
+                    send_failures.fetch_add(1, std::memory_order_relaxed);
+            } });
+    }
+
+    for (auto &s : senders)
+        s.join();
+
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        EXPECT_TRUE(cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(30),
+                                  [&]
+                                  { return static_cast<int>(received.size()) >= kTotal; }));
+    }
+
+    EXPECT_EQ(send_failures.load(), 0);
+    EXPECT_EQ(bad_echo.load(), 0) << "response echoed a body that is not ours";
+    EXPECT_EQ(static_cast<int>(received.size()), kTotal) << "responses missing";
+
+    client.shutdown();
+    server.stop();
+    server_thread.join();
+    unlink(path.c_str());
+}

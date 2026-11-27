@@ -7,6 +7,10 @@
 //   4. 后台线程 epoll 监听 resp_notify_fd → drain_responses → _cb_message 派发
 //
 // send(): 序列化 → write_request（内部发布后恰好通知 Server 一次）
+//
+// 线程模型：send() 可被多个业务线程并发调用，同一 client 的发送由通道写锁
+//           串行化；要真并发请每线程一个 client。connect()/shutdown() 不得与
+//           send() 并发，生命周期由调用方保证。
 
 #include "general/abstract.hpp"
 #include "general/shm_channel.hpp"

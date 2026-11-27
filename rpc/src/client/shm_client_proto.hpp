@@ -2,6 +2,10 @@
 // shm_client_proto.hpp — SHM + Protobuf 零拷贝 Client
 // 写端: reserve → SerializeToArray 直接进 ring buffer（零拷贝）
 // 读端: read_response_view → ParseFromArray（protobuf 紧凑二进制，直接从 ring 解析）
+//
+// 线程模型：send() 可被多个业务线程并发调用，同一 client 的发送由通道写锁
+//           串行化；要真并发请每线程一个 client。connect()/shutdown() 不得与
+//           send() 并发，生命周期由调用方保证。
 
 #include "general/abstract.hpp"
 #include "general/shm_channel.hpp"

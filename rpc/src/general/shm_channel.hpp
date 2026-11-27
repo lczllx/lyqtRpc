@@ -87,6 +87,14 @@ namespace lcz_rpc
     public:
         using ptr = std::shared_ptr<ShmChannel>;
 
+        // 进程内并发契约（跨进程两个 ShmChannel 对象各持一份，仍是 SPSC）：
+        //   写：同一方向的 write_*/reserve_* 可被多个线程并发调用，由该方向的
+        //       写锁（_write_req_mtx/_write_resp_mtx）串行化；reserve 到 commit
+        //       期间一直持锁。要真正并行请每线程一个 client/通道。
+        //   读：每个方向只允许一个消费者线程；read_*_view 在 release 之前独占
+        //       该帧，期间不得再次 acquire，release 后也不得继续使用 body。
+        //   生命周期：create/open 与 destroy 不得与 send/read 并发。
+
         // Server 端
         bool create(const std::string &name, size_t req_buf_size, size_t resp_buf_size);
         //   shm_open(O_CREAT|O_RDWR|O_EXCL, 0600)；EEXIST 时仅回收创建者已退出的残留段
@@ -116,6 +124,7 @@ namespace lcz_rpc
         // 该帧起点，生产者据此认为这块内存仍被占用，不会覆盖它。
         // 契约：同一方向 read → release 必须成对；未 release 时再次 read 返回 false
         //       （推 read_idx 会放行生产者，让正在读的视图失效）。
+        // 每个方向只允许一个消费者线程调用，view 不跨线程传递。
         struct FrameView
         {
             std::span<const char> body;      // 不含 8B 帧头
@@ -266,6 +275,7 @@ namespace lcz_rpc
         };
 
         // body_capacity 超过单帧上限或 ring 容量：立即失败（重试不会变好）
+        // 可从多个线程调用；同一方向的 reserve 到 commit/abort 由写锁串行化
         std::optional<WriteReservation> reserve_request(
             size_t body_capacity, int wait_ms = SHM_REQUEST_WAIT_MS);
         std::optional<WriteReservation> reserve_response(
