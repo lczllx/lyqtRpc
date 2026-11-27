@@ -960,6 +960,9 @@ namespace lcz_rpc
                     // FlatBuffers 消息走 SHM 零拷贝路径，不经过 MessageFactory
                     LCZ_ERROR("FlatBuffers messages must use ShmZcReader, not MessageFactory");
                     return nullptr;
+                case MsgType::MSG_PAD:
+                    // 填充帧由 ShmChannel 读路径内部跳过，正常不会走到这里
+                    return nullptr;
                 default:
                     LCZ_ERROR("Invalid message type!");
                     return nullptr;

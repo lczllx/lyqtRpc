@@ -402,6 +402,15 @@ namespace lcz_rpc
             memcpy(&mt, data_base + offset + 4, 4);
             view.type = static_cast<MsgType>(mt);
 
+            // 5b. 填充帧：零拷贝写路径里 builder 反向构建会在真实帧头前留空隙，
+            //     这段空隙被写成 frame_len=prefix_len 的 MSG_PAD 帧。跳过它继续
+            //     找真实帧；frame_len 已在上一步校验过 <= contig。
+            if (view.type == MsgType::MSG_PAD)
+            {
+                ch.read_idx.store(r + frame_len, std::memory_order_release);
+                continue;
+            }
+
             // 6. body 直接指向 ring：read_idx 不动，生产者看到未消费就不会覆盖
             view.body = std::span<const char>(data_base + offset + 8, frame_len - 8);
             pinned_end = r + frame_len;
@@ -924,6 +933,17 @@ namespace lcz_rpc
                       _publish_from, w);
             abort();
             return false;
+        }
+
+        // prefix 空隙写成显式长度的 PAD 帧：读端按 frame_len 跳过，不会把
+        // 空隙里的残留字节当成帧头。PAD 帧必须写在真实帧头之前发布。
+        if (prefix_len > 0)
+        {
+            uint64_t pad_offset = _start % _ch->data_size;
+            uint32_t pad_len = static_cast<uint32_t>(prefix_len);
+            int32_t pad_type = static_cast<int32_t>(MsgType::MSG_PAD);
+            memcpy(_data + pad_offset, &pad_len, 4);
+            memcpy(_data + pad_offset + 4, &pad_type, 4);
         }
 
         uint64_t offset = (_start + prefix_len) % _ch->data_size;

@@ -28,7 +28,7 @@ namespace lcz_rpc
     {
     public:
         ShmClientZc(const std::string &notify_path = "lcz_shm_zc_notify")
-            : _notify_path(notify_path)
+            : _notify_path(notify_path), _direct_write(!flat_direct_write_disabled())
         {
             if (const char *env = std::getenv("LCZ_SHM_WRITE_WAIT_MS"))
                 _write_wait_ms = std::atoi(env);
@@ -107,18 +107,71 @@ namespace lcz_rpc
                 return false;
             }
 
-            flatbuffers::FlatBufferBuilder builder(256);
-            auto id = builder.CreateString(req->rid());
-            auto method = builder.CreateString(req->method());
-            auto trace_id = builder.CreateString(req->trace_id());
-            auto span_id = builder.CreateString(req->span_id());
             std::string params_json;
             JSON::serialize(req->params(), params_json);
-            auto params_vec = builder.CreateVector(
-                reinterpret_cast<const uint8_t *>(params_json.data()), params_json.size());
-            auto root = fb::CreateRpcRequest(builder, id, method, trace_id, span_id, params_vec);
-            builder.Finish(root);
+            auto build_request = [&req, &params_json](flatbuffers::FlatBufferBuilder &builder)
+            {
+                auto id = builder.CreateString(req->rid());
+                auto method = builder.CreateString(req->method());
+                auto trace_id = builder.CreateString(req->trace_id());
+                auto span_id = builder.CreateString(req->span_id());
+                auto params_vec = builder.CreateVector(
+                    reinterpret_cast<const uint8_t *>(params_json.data()), params_json.size());
+                builder.Finish(fb::CreateRpcRequest(builder, id, method, trace_id, span_id, params_vec));
+            };
 
+            // 4a 快路径：FlatBuffers 直接构建在 ring 预留区内，payload 0 拷贝。
+            // builder 反向构建留下 prefix 空隙，由 commit_at 写成 PAD 帧。
+            // 上界放不进 ring 时跳过；分配越界或 prefix 非法时 abort 预留，
+            // 下面回退到堆 builder + write_request，不发布半帧。
+            const size_t bound = flat_request_bound(
+                req->rid().size(), req->method().size(), req->trace_id().size(),
+                req->span_id().size(), params_json.size());
+            if (_direct_write && bound + 16 + 8 <= _channel.req_capacity())
+            {
+                auto res = _channel.reserve_request(bound + 16, _write_wait_ms);
+                if (!res)
+                {
+                    if (_conn)
+                    {
+                        if (!_channel.is_open())
+                        {
+                            _conn->setLastSendError(RpcError::CONN_CLOSED);
+                            _conn->markDead();
+                        }
+                        else
+                        {
+                            // ring 满/等待超时：本地过载，可退避，不计熔断
+                            _conn->setLastSendError(RpcError::BACKOFF);
+                        }
+                    }
+                    return false;
+                }
+                try
+                {
+                    std::span<char> body_span = res->body();
+                    std::span<char> arena_span = flat_arena(body_span);
+                    if (arena_span.empty())
+                        throw std::bad_alloc{};
+                    // 整个 arena 一次性交给 builder：上界内不会再有第二次分配
+                    RingBufAllocator alloc(arena_span);
+                    flatbuffers::FlatBufferBuilder builder(arena_span.size(), &alloc, false, 8);
+                    build_request(builder);
+                    size_t size = builder.GetSize();
+                    size_t prefix = static_cast<size_t>(
+                        builder.GetBufferPointer() -
+                        reinterpret_cast<const uint8_t *>(body_span.data()));
+                    if (res->commit_at(prefix, size, MsgType::REQ_RPC_FLAT))
+                        return true; // 发布 + 通知已由 commit_at 完成
+                }
+                catch (const std::bad_alloc &)
+                {
+                    // 上界估小或预留区不足：res 析构时 abort，回退堆 builder
+                }
+            }
+
+            flatbuffers::FlatBufferBuilder builder(256);
+            build_request(builder);
             std::string body(reinterpret_cast<const char *>(builder.GetBufferPointer()),
                              builder.GetSize());
             // 单帧超过 ring 容量：重试不会变好，直接按配置/载荷错误上报
@@ -240,6 +293,7 @@ namespace lcz_rpc
         std::string _shm_name;
         std::jthread _worker;
         int _write_wait_ms = SHM_REQUEST_WAIT_MS; // ring 满时的有界等待预算（LCZ_SHM_WRITE_WAIT_MS 可覆盖）
+        bool _direct_write = true;                // LCZ_SHM_DISABLE_DIRECT_WRITE=1 时强制走堆 builder 回退
     };
 
 } // namespace lcz_rpc

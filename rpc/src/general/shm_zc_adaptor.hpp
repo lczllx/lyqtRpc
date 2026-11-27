@@ -17,7 +17,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <new>
+#include <span>
 #include <string>
 #include <string_view>
 #include <typeinfo>
@@ -38,13 +41,15 @@ namespace lcz_rpc
         RingBufAllocator(std::span<char> buf)
             : _buf(reinterpret_cast<uint8_t *>(buf.data())), _capacity(buf.size()) {}
 
+        // 越界必须抛异常：FlatBuffers 的 vector_downward::reallocate 在分配失败后
+        // 仍会用返回指针继续写，返回 nullptr 会直接写空指针（segfault / 堆破坏）。
         uint8_t *allocate(size_t size) override
         {
             if (_offset + size > _capacity)
             {
-                LCZ_ERROR("RingBufAllocator OOM: need=%zu offset=%zu capacity=%zu",
-                          size, _offset, _capacity);
-                return nullptr;
+                LCZ_WARN("RingBufAllocator OOM: need=%zu offset=%zu capacity=%zu",
+                         size, _offset, _capacity);
+                throw std::bad_alloc{};
             }
             uint8_t *ptr = _buf + _offset;
             _offset += size;
@@ -63,6 +68,53 @@ namespace lcz_rpc
         size_t _capacity;
         size_t _offset = 0;
     };
+
+    // ---- FlatBuffers 线性 buffer 上界估算（计划 §4.5） ----
+    // 只需保证 bound >= builder.GetSize()：估小了分配时抛 bad_alloc（安全回退到
+    // 堆 builder），估大了只是多留一段 PAD 空间。对齐边界由单测覆盖。
+    inline size_t flat_align4(size_t n) { return (n + 3) & ~size_t(3); }
+
+    // 请求：root(4) + 单表 vtable/对象/对齐余量(64) + 4 个字符串 + params 向量。
+    // 每个字符串：长度前缀 4 + 结尾 '\0' 1 + 对齐填充 + table 内 4B uoffset。
+    inline size_t flat_request_bound(size_t id_len, size_t method_len,
+                                     size_t trace_id_len, size_t span_id_len,
+                                     size_t params_len)
+    {
+        auto str = [](size_t n) { return flat_align4(n + 1) + 8; };
+        return 64 + str(id_len) + str(method_len) + str(trace_id_len) +
+               str(span_id_len) + (flat_align4(params_len) + 8);
+    }
+
+    // 响应：root + 单表 + id 字符串 + result 向量
+    inline size_t flat_response_bound(size_t id_len, size_t result_len)
+    {
+        auto str = [](size_t n) { return flat_align4(n + 1) + 8; };
+        return 64 + str(id_len) + (flat_align4(result_len) + 8);
+    }
+
+    // 调试开关：LCZ_SHM_DISABLE_DIRECT_WRITE=1 时跳过 ring 内直接构建，强制走
+    // 堆 builder 回退路径。直接写只在“上界放不下 / 构建越界”时回退，正常流量
+    // 难以稳定命中；该开关让回退路径可被确定性覆盖与对比（与 LCZ_SHM_WRITE_WAIT_MS
+    // 同类调试口），在 client/server 构造时读取。
+    inline bool flat_direct_write_disabled()
+    {
+        const char *v = std::getenv("LCZ_SHM_DISABLE_DIRECT_WRITE");
+        return v && *v && *v != '0';
+    }
+
+    // 在预留区里选一个 8 字节对齐的 arena 给 FlatBufferBuilder。
+    // builder 反向构建、按 arena 末尾对齐计算偏移，因此 arena 起始地址必须
+    // 8 对齐，否则序列化结果在 ring 里是未对齐访问。起始处让出的字节由
+    // PAD 帧吸收（调用方把它计入 prefix_len）。
+    // 预留区不足 8 字节时返回空 span，调用方按分配失败处理。
+    inline std::span<char> flat_arena(std::span<char> body)
+    {
+        auto addr = reinterpret_cast<uintptr_t>(body.data());
+        size_t off = (8 - (addr & 7)) & 7;
+        if (body.size() <= off)
+            return {};
+        return {body.data() + off, (body.size() - off) & ~size_t(7)};
+    }
 
     // 零拷贝读取辅助
     // 从 read_request_view/read_response_view 拿到的 body 构造，

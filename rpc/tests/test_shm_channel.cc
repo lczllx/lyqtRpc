@@ -1412,6 +1412,115 @@ TEST_F(ShmChannelTest, FrameLeaseSkipsTailAndWraps)
     shm_unlink(name.c_str());
 }
 
+// 11. PAD 帧（P1-4a）：零拷贝写路径用 PAD 吸收 builder 反向构建的前缀空隙
+
+// 显式长度的 PAD 帧被读端跳过，拷贝读和视图读都不上报
+TEST_F(ShmChannelTest, PadFrameIsSkipped)
+{
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_pad_skip", 256, 256));
+    ASSERT_TRUE(ch.write_request(std::string(16, 'p'), MsgType::MSG_PAD));
+    ASSERT_TRUE(ch.write_request("real", MsgType::REQ_RPC_PROTO));
+
+    std::string body;
+    MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(type, MsgType::REQ_RPC_PROTO);
+    EXPECT_EQ(body, "real");
+    EXPECT_FALSE(ch.read_request(body, type));
+
+    // 视图/lease 路径同样跳过
+    ASSERT_TRUE(ch.write_request(std::string(8, 'q'), MsgType::MSG_PAD));
+    ASSERT_TRUE(ch.write_request("view", MsgType::REQ_RPC_FLAT));
+    auto lease = ch.try_read_request_view();
+    ASSERT_TRUE(lease.has_value());
+    EXPECT_EQ(lease->type(), MsgType::REQ_RPC_FLAT);
+    EXPECT_EQ(lease->body_view(), "view");
+    lease->release();
+    EXPECT_FALSE(ch.try_read_request_view().has_value());
+    ch.destroy();
+}
+
+// commit_at 带 prefix：PAD 帧覆盖 [start, start+prefix)，真实帧紧贴其后
+TEST_F(ShmChannelTest, CommitAtWithPrefixPublishesPadAndBody)
+{
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_pad_prefix", 256, 256));
+
+    auto res = ch.reserve_request(64);
+    ASSERT_TRUE(res.has_value());
+    // 模拟 builder 反向构建：payload 落在预留区中间，前面留 16B 空隙
+    const size_t prefix = 16;
+    const size_t body_len = 24;
+    std::span<char> span = res->body();
+    memset(span.data() + prefix, 'b', body_len);
+    ASSERT_TRUE(res->commit_at(prefix, body_len, MsgType::REQ_RPC_FLAT));
+
+    // 读端只看得到真实帧，PAD 在 read_frame_view 内部被跳过
+    auto lease = ch.try_read_request_view();
+    ASSERT_TRUE(lease.has_value());
+    EXPECT_EQ(lease->type(), MsgType::REQ_RPC_FLAT);
+    EXPECT_EQ(lease->body_view(), std::string(body_len, 'b'));
+    lease->release();
+
+    // 读端位置正好在真实帧之后：下一帧能正常读到
+    ASSERT_TRUE(ch.write_request("next", MsgType::REQ_RPC_PROTO));
+    std::string body;
+    MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(body, "next");
+    ch.destroy();
+}
+
+// prefix 1–7 放不下 PAD 帧头：commit_at 拒绝发布，ring 状态不变
+TEST_F(ShmChannelTest, CommitAtRejectsTinyPrefix)
+{
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_pad_bad_prefix", 256, 256));
+
+    for (size_t prefix : {1u, 4u, 7u})
+    {
+        auto res = ch.reserve_request(32);
+        ASSERT_TRUE(res.has_value()) << "prefix=" << prefix;
+        EXPECT_FALSE(res->commit_at(prefix, 8, MsgType::REQ_RPC_FLAT))
+            << "prefix=" << prefix;
+    }
+
+    std::string body;
+    MsgType type;
+    EXPECT_FALSE(ch.read_request(body, type));
+    ASSERT_TRUE(ch.write_request("ok", MsgType::REQ_RPC_PROTO));
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(body, "ok");
+    ch.destroy();
+}
+
+// 环尾跳过之后紧接 PAD 帧：读端先跳环尾、再跳 PAD、最后读到真实帧
+TEST_F(ShmChannelTest, PadFrameAfterRingWrap)
+{
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_pad_wrap", 128, 128));
+
+    ASSERT_TRUE(ch.write_request(std::string(100, 'a'), MsgType::REQ_RPC_PROTO));
+    std::string body;
+    MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type)); // read_idx=108，尾部只剩 20B
+
+    auto res = ch.reserve_request(32); // 40B 帧放不进尾部 → 从 0 重新预留
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->start_index() % 128, 0u);
+    const size_t prefix = 12;
+    const size_t body_len = 20;
+    std::span<char> span = res->body();
+    memset(span.data() + prefix, 'w', body_len);
+    ASSERT_TRUE(res->commit_at(prefix, body_len, MsgType::REQ_RPC_FLAT));
+
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(type, MsgType::REQ_RPC_FLAT);
+    EXPECT_EQ(body, std::string(body_len, 'w'));
+    ch.destroy();
+}
+
 // 默认段大小从 64MB 降到 8MB（按 64 客户端算，单方向常驻页从 4GB 降到 512MB）
 TEST(ShmConfigTest, DefaultBufferIsEightMB) {
     EXPECT_EQ(lcz_rpc::SHM_DEFAULT_BUF_SIZE, 8u * 1024 * 1024);

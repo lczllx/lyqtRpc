@@ -18,6 +18,8 @@
 #   test_shm_memory_order.cc    SHM ring 内存序：同映射双线程（TSan）+ fork 跨进程往返
 #   test_shm_fault.cc           SHM 故障注入：创建者崩溃/半写/残留段/满环 BACKOFF/notify 丢失
 #   test_shm_concurrency.cc     SHM 多线程发送契约：同一通道并发写 + 单 client 多线程 send
+#   test_shm_zc_adaptor.cc      zc 适配层：RingBufAllocator 分配/越界、FlatBuffers 上界、ShmZcReader
+#   test_shm_zc_direct.cc       zc 直接构建在 ring 内：请求/响应往返（含环尾 PAD）+ 堆回退
 #   test_metrics.cc             Prometheus 指标内存模型（Counter/Gauge/Histogram/导出格式）
 #   test_metrics_server.cc      /metrics HTTP 端点起停 + process_* 采集
 #   test_memory_circuit_store.cc  熔断状态内存存储 save/load/remove
@@ -64,10 +66,12 @@ add_executable(lcz_rpc_unit_tests
   test_topic.cc
 )
 
-# shm_zc_adaptor 依赖本地安装的 FlatBuffers（含生成头 rpc_message_generated.h），
-# flatc 缺失（LCZ_HAVE_FLATBUFFERS=FALSE）时跳过该文件与 include 路径。
+# shm_zc_adaptor / zc 直接写依赖本地安装的 FlatBuffers（含生成头
+# rpc_message_generated.h），flatc 缺失（LCZ_HAVE_FLATBUFFERS=FALSE）时跳过。
 if(TARGET lcz_flatbuf)
-  target_sources(lcz_rpc_unit_tests PRIVATE test_shm_zc_adaptor.cc)
+  target_sources(lcz_rpc_unit_tests PRIVATE
+    test_shm_zc_adaptor.cc
+    test_shm_zc_direct.cc)
   target_link_libraries(lcz_rpc_unit_tests PRIVATE lcz_flatbuf)
 endif()
 

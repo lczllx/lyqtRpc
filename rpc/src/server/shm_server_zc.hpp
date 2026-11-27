@@ -34,7 +34,8 @@ namespace lcz_rpc
                     int worker_threads = 4)
             : _notify_path(notify_path), _shm_prefix(shm_prefix),
               _req_size(req_size), _resp_size(resp_size),
-              _max_clients(max_clients), _worker_count(worker_threads) {}
+              _max_clients(max_clients), _worker_count(worker_threads),
+              _direct_write(!flat_direct_write_disabled()) {}
 
         void start() override
         {
@@ -115,20 +116,58 @@ namespace lcz_rpc
 
                 auto conn = std::make_shared<ShmConnection>();
                 conn->setName("shm_server_zc_" + std::to_string(next_id - 1));
-                conn->setSender([weak_entry = std::weak_ptr<ClientEntry>(entry)](const BaseMessage::ptr &msg)
+                conn->setSender([weak_entry = std::weak_ptr<ClientEntry>(entry),
+                                 direct_write = _direct_write](const BaseMessage::ptr &msg)
                                 {
                 auto entry = weak_entry.lock();
                 if (!entry) return false; // 连接已销毁，通道句柄失效，丢弃响应
                 auto resp = std::dynamic_pointer_cast<RpcResponse>(msg);
                 if (!resp) return false;
-                flatbuffers::FlatBufferBuilder builder(256);
-                auto id = builder.CreateString(resp->rid());
-                int rcode = static_cast<int>(resp->rcode());
                 std::string result_json;
                 JSON::serialize(resp->result(), result_json);
-                auto rv = builder.CreateVector(
-                    reinterpret_cast<const uint8_t*>(result_json.data()), result_json.size());
-                builder.Finish(fb::CreateRpcResponse(builder, id, rcode, rv));
+                auto build_response = [&resp, &result_json](flatbuffers::FlatBufferBuilder &builder)
+                {
+                    auto id = builder.CreateString(resp->rid());
+                    int rcode = static_cast<int>(resp->rcode());
+                    auto rv = builder.CreateVector(
+                        reinterpret_cast<const uint8_t*>(result_json.data()), result_json.size());
+                    builder.Finish(fb::CreateRpcResponse(builder, id, rcode, rv));
+                };
+
+                // 4a 快路径：响应直接构建在响应 ring 的预留区内（0 拷贝），
+                // 反向构建留下的 prefix 空隙由 commit_at 写成 PAD 帧。
+                // 分配越界/prefix 非法时 abort 预留，回退到堆 builder + write_response。
+                const size_t bound = flat_response_bound(resp->rid().size(), result_json.size());
+                if (direct_write && bound + 16 + 8 <= entry->channel.resp_capacity())
+                {
+                    auto res = entry->channel.reserve_response(bound + 16, SHM_RESPONSE_WAIT_MS);
+                    if (res)
+                    {
+                        try
+                        {
+                            std::span<char> body_span = res->body();
+                            std::span<char> arena_span = flat_arena(body_span);
+                            if (arena_span.empty())
+                                throw std::bad_alloc{};
+                            RingBufAllocator alloc(arena_span);
+                            flatbuffers::FlatBufferBuilder builder(arena_span.size(), &alloc, false, 8);
+                            build_response(builder);
+                            size_t size = builder.GetSize();
+                            size_t prefix = static_cast<size_t>(
+                                builder.GetBufferPointer() -
+                                reinterpret_cast<const uint8_t *>(body_span.data()));
+                            if (res->commit_at(prefix, size, MsgType::RSP_RPC_FLAT))
+                                return true; // 发布 + 通知已由 commit_at 完成
+                        }
+                        catch (const std::bad_alloc &)
+                        {
+                            // 上界估小或预留区不足：res 析构时 abort，回退堆 builder
+                        }
+                    }
+                }
+
+                flatbuffers::FlatBufferBuilder builder(256);
+                build_response(builder);
                 std::string body(reinterpret_cast<const char*>(builder.GetBufferPointer()),
                                  builder.GetSize());
                 if (!entry->channel.write_response(body, MsgType::RSP_RPC_FLAT))
@@ -304,6 +343,7 @@ namespace lcz_rpc
         std::string _notify_path, _shm_prefix;
         size_t _req_size, _resp_size;
         int _max_clients, _worker_count;
+        bool _direct_write = true; // LCZ_SHM_DISABLE_DIRECT_WRITE=1 时强制走堆 builder 回退
         std::atomic<int> _listen_fd{-1};
         std::atomic<bool> _running{false};
         std::vector<std::unique_ptr<Worker>> _workers;

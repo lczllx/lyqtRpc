@@ -47,6 +47,7 @@ namespace lcz_rpc
         RSP_SERVICE_PROTO, // 服务响应（纯 Proto）
         REQ_RPC_FLAT,      // RPC 请求（FlatBuffers，SHM 零拷贝）
         RSP_RPC_FLAT,      // RPC 响应（FlatBuffers，SHM 零拷贝）
+        MSG_PAD,           // ring 内填充帧：读端跳过，不进入派发，不产生消息对象
     };
 
     // 响应码类型定义
