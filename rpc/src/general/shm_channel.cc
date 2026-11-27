@@ -245,75 +245,70 @@ namespace lcz_rpc
         return true;
     }
 
-    // 内部：写一帧到指定通道
+    // 内部：在指定通道预留一帧的位置（持写锁，commit 之前不发布）
     // ch        — req_channel 或 resp_channel
     // data_base — 该通道数据区的起始地址
-    // body      — 已序列化好的消息体
-    // type      — 消息类型，告诉对端反序列化成什么
+    // body_capacity — 调用方要写的 body 字节数
     // wait_ms   — ring 满时的有界等待预算（背压）；0 表示立即失败
-    bool ShmChannel::write_to(ShmRingBuf &ch, char *data_base,
-                              std::string_view body, MsgType type, int wait_ms)
+    std::optional<ShmChannel::WriteReservation>
+    ShmChannel::reserve(ShmRingBuf &ch, char *data_base, std::mutex &mtx,
+                        bool is_request, size_t body_capacity, int wait_ms)
     {
         // 帧格式：| 4B frame_len | 4B msg_type | body |
         // frame_len = 8 + body_len，不含自身 4B
-        if (body.size() > UINT32_MAX - 8)
+        if (body_capacity > UINT32_MAX - 8)
         {
-            LCZ_ERROR("write_to: body too large (%zu bytes)", body.size());
-            return false;
+            LCZ_ERROR("reserve: body too large (%zu bytes)", body_capacity);
+            return std::nullopt;
         }
-        uint32_t body_len = static_cast<uint32_t>(body.size());
+        uint32_t body_len = static_cast<uint32_t>(body_capacity);
         uint32_t frame_len = 8 + body_len;
         uint64_t ds = ch.data_size; // ring buffer 数据区总大小
 
         // 单帧永远装不下：立即失败。等满预算再失败只会把配置错误伪装成超时。
         if (ds < frame_len)
         {
-            LCZ_ERROR("write_to: frame_len=%u exceeds ring capacity=%lu", frame_len, ds);
-            return false;
+            LCZ_ERROR("reserve: frame_len=%u exceeds ring capacity=%lu", frame_len, ds);
+            return std::nullopt;
         }
 
-        LCZ_DEBUG("write_to: frame_len=%u body_len=%u wait_ms=%d data_size=%lu",
+        LCZ_DEBUG("reserve: frame_len=%u body_len=%u wait_ms=%d data_size=%lu",
                   frame_len, body_len, wait_ms, ds);
 
+        std::unique_lock<std::mutex> lock(mtx);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(wait_ms > 0 ? wait_ms : 0);
         int spins = 0;
 
         for (;;)
         {
-            // 1. 读生产者位置（自己写的，relaxed 够用）
+            // 1. 读生产者位置（持锁时只有本对象在写，relaxed 够用）
             uint64_t w = ch.write_idx.load(std::memory_order_relaxed);
             //    读消费者位置（对端写的，acquire 才能看到对方的消费进度）
             uint64_t r = ch.read_idx.load(std::memory_order_acquire);
 
-            LCZ_DEBUG("write_to idx: w=%lu r=%lu used=%lu", w, r, w - r);
-
-            uint64_t offset = 0;
-            bool space_ok = true;
-
             // 2. 检查空间：总大小 - 已用 = data_size - (w - r)
             //    uint64 回绕自动正确：如 w=5 r=UINT64_MAX-10 → 5-(-11)=16 ✓
-            if (ds - (w - r) < frame_len)
+            if (ds - (w - r) >= frame_len)
             {
-                LCZ_DEBUG("write_to ring buffer full (avail=%lu < need=%u), waiting...",
-                          ds - (w - r), frame_len);
-                space_ok = false;
-            }
-            else
-            {
-                // 3. 计算写入位置
-                offset = w % ds;      // 环形偏移
+                uint64_t offset = w % ds;      // 环形偏移
                 uint64_t contig = ds - offset; // 从 offset 到 buffer 末尾还剩多少连续字节
 
-                // 4. 尾部连续空间不够容下整帧 → 写跳过帧，从 buffer 头重新开始
-                if (contig < frame_len)
+                // 3. 尾部连续空间够：直接预留
+                if (contig >= frame_len)
                 {
-                    LCZ_DEBUG("write_to wrap: offset=%lu contig=%lu < frame_len=%u, writing skip frame",
-                              offset, contig, frame_len);
-                    // 写一个 frame_len=0 的标记，consumer 读到 0 知道这是填充
+                    LCZ_DEBUG("reserve: start=%lu capacity=%zu", w, body_capacity);
+                    return WriteReservation(this, &ch, data_base, is_request,
+                                            w, w, body_capacity, std::move(lock));
+                }
+
+                // 4. 尾部放不下整帧 → 写跳过帧，从 buffer 头重新开始
+                if (ds - (w + contig - r) >= frame_len)
+                {
+                    LCZ_DEBUG("reserve: skip %lu bytes at offset=%lu", contig, offset);
                     if (contig >= 4)
                     {
-                        // 正常写跳过帧
+                        // 写一个 frame_len=0 的标记，consumer 读到 0 知道这是填充
                         static const uint32_t kSkip = 0;
                         memcpy(data_base + offset, &kSkip, 4);
                     }
@@ -324,47 +319,22 @@ namespace lcz_rpc
                         static const char kZero[3] = {0, 0, 0};
                         memcpy(data_base + offset, kZero, contig);
                     }
-                    w += contig;
-                    offset = 0;
-                    // 跳过后重新检查
-                    if (ds - (w - r) < frame_len)
-                    {
-                        LCZ_DEBUG("write_to after wrap still full, waiting");
-                        space_ok = false; // 跳过帧浪费了尾部空间，总量不够了
-                    }
+                    return WriteReservation(this, &ch, data_base, is_request,
+                                            w + contig, w, body_capacity, std::move(lock));
                 }
             }
 
-            if (space_ok)
-            {
-                // 5. 写 frame_len（4B，不含自身）
-                LCZ_DEBUG("write_to writing at offset=%lu: frame_len=%u type=%d body_len=%u",
-                          offset, frame_len, static_cast<int>(type), body_len);
-                memcpy(data_base + offset, &frame_len, 4);
-                //    写 msg_type（4B，int32 格式）
-                int32_t mt = static_cast<int32_t>(type);
-                memcpy(data_base + offset + 4, &mt, 4);
-                //    写 body（变长）
-                memcpy(data_base + offset + 8, body.data(), body_len);
-
-                // 6. 公布新位置
-                //    release：保证上面三个 memcpy 全部完成，对端 acquire 才能看到
-                ch.write_idx.store(w + frame_len, std::memory_order_release);
-                LCZ_DEBUG("write_to done, new write_idx=%lu", w + frame_len);
-                return true;
-            }
-
-            // 7. 空间不足：在预算内等待消费者腾出空间（有界背压）
+            // 5. 空间不足：在预算内等待消费者腾出空间（有界背压）
             if (wait_ms <= 0)
             {
-                LCZ_DEBUG("write_to failed: ring full, wait_ms=0");
-                return false;
+                LCZ_DEBUG("reserve failed: ring full, wait_ms=0");
+                return std::nullopt;
             }
             if (std::chrono::steady_clock::now() >= deadline)
             {
-                LCZ_WARN("write_to failed: ring full after %dms wait (frame_len=%u)",
+                LCZ_WARN("reserve failed: ring full after %dms wait (frame_len=%u)",
                          wait_ms, frame_len);
-                return false;
+                return std::nullopt;
             }
             // 短暂拥塞先让出 CPU；持续拥塞再睡眠，避免生产者空转烧核
             if (spins++ < 32)
@@ -468,14 +438,17 @@ namespace lcz_rpc
     }
 
     // 请求方向（Client → Server）
-    // 委托到 write_to / read_from，走 req_channel
+    // 委托到 reserve / commit，走 req_channel
     bool ShmChannel::write_request(std::string_view body, MsgType type, int wait_ms)
     {
         LCZ_DEBUG("write_request: body_len=%zu type=%d wait_ms=%d",
                   body.size(), static_cast<int>(type), wait_ms);
-        bool ok = write_to(_ctrl->req_channel, _req_data, body, type, wait_ms);
-        if (ok)
-            notify_req(); // 发布成功恰好通知一次；失败不回滚已发布的帧
+        auto res = reserve_request(body.size(), wait_ms);
+        if (!res)
+            return false;
+        if (!body.empty())
+            memcpy(res->body().data(), body.data(), body.size());
+        bool ok = res->commit(body.size(), type);
         LCZ_DEBUG("write_request result=%d", ok);
         return ok;
     }
@@ -488,14 +461,17 @@ namespace lcz_rpc
     }
 
     // 响应方向（Server → Client）
-    // 委托到 write_to / read_from，走 resp_channel
+    // 委托到 reserve / commit，走 resp_channel
     bool ShmChannel::write_response(std::string_view body, MsgType type, int wait_ms)
     {
         LCZ_DEBUG("write_response: body_len=%zu type=%d wait_ms=%d",
                   body.size(), static_cast<int>(type), wait_ms);
-        bool ok = write_to(_ctrl->resp_channel, _resp_data, body, type, wait_ms);
-        if (ok)
-            notify_resp(); // 发布成功恰好通知一次；失败不回滚已发布的帧
+        auto res = reserve_response(body.size(), wait_ms);
+        if (!res)
+            return false;
+        if (!body.empty())
+            memcpy(res->body().data(), body.data(), body.size());
+        bool ok = res->commit(body.size(), type);
         LCZ_DEBUG("write_response result=%d", ok);
         return ok;
     }
@@ -866,92 +842,68 @@ namespace lcz_rpc
 
     // 零拷贝写入原语（FlatBuffers/Protobuf 直接写入 ring buffer）
 
-    std::span<char> ShmChannel::req_write_ptr()
+    std::optional<ShmChannel::WriteReservation>
+    ShmChannel::reserve_request(size_t body_capacity, int wait_ms)
     {
-        uint64_t w = _ctrl->req_channel.write_idx.load(std::memory_order_relaxed);
-        uint64_t r = _ctrl->req_channel.read_idx.load(std::memory_order_acquire);
-        uint64_t ds = _ctrl->req_channel.data_size;
-        uint64_t used  = w - r;
-        uint64_t avail = ds - used;
-        if (avail < 8)
-        {
-            LCZ_DEBUG("req_write_ptr: ring buffer full (avail=%lu)", avail);
-            return {};
-        }
-        uint64_t offset = w % ds;
-        uint64_t contig = ds - offset;
-        uint64_t body_contig = std::min(avail, contig);
-        // 至少留 8 字节给 frame header（4B frame_len + 4B msg_type）
-        if (body_contig <= 8)
-        {
-            LCZ_DEBUG("req_write_ptr: not enough contiguous space for header+body");
-            return {};
-        }
-        LCZ_DEBUG("req_write_ptr: w=%lu r=%lu offset=%lu contig_avail=%zu", w, r, offset, static_cast<size_t>(body_contig - 8));
-        return std::span<char>(_req_data + offset + 8, static_cast<size_t>(body_contig - 8));
+        if (!_ctrl)
+            return std::nullopt;
+        return reserve(_ctrl->req_channel, _req_data, _write_req_mtx, true,
+                       body_capacity, wait_ms);
     }
 
-    void ShmChannel::req_commit(size_t body_len, MsgType type)
+    std::optional<ShmChannel::WriteReservation>
+    ShmChannel::reserve_response(size_t body_capacity, int wait_ms)
     {
-        uint64_t w  = _ctrl->req_channel.write_idx.load(std::memory_order_relaxed);
-        uint64_t ds = _ctrl->req_channel.data_size;
-        uint64_t offset = w % ds;
+        if (!_ctrl)
+            return std::nullopt;
+        return reserve(_ctrl->resp_channel, _resp_data, _write_resp_mtx, false,
+                       body_capacity, wait_ms);
+    }
+
+    bool ShmChannel::WriteReservation::commit_at(size_t prefix_len, size_t body_len,
+                                                 MsgType type)
+    {
+        if (!_active || !_ch || !_owner)
+            return false;
+        // prefix_len 只能是 0 或 >= 8（空隙要能放下一整个 PAD 帧头）
+        if (body_len > _capacity || prefix_len > _capacity ||
+            (prefix_len != 0 && prefix_len < 8) ||
+            body_len > _capacity - prefix_len)
+        {
+            LCZ_ERROR("commit_at: invalid len (prefix=%zu body=%zu capacity=%zu)",
+                      prefix_len, body_len, _capacity);
+            abort();
+            return false;
+        }
+        // 持锁时应当恒真：作为防御，防止另一个映射或 double commit 已推走 write_idx
+        uint64_t w = _ch->write_idx.load(std::memory_order_relaxed);
+        if (w != _publish_from)
+        {
+            LCZ_ERROR("commit_at: write_idx moved (publish_from=%lu now=%lu)",
+                      _publish_from, w);
+            abort();
+            return false;
+        }
+
+        uint64_t offset = (_start + prefix_len) % _ch->data_size;
         uint32_t frame_len = static_cast<uint32_t>(8 + body_len);
-
-        LCZ_DEBUG("req_commit: offset=%lu body_len=%zu frame_len=%u type=%d",
-                  offset, body_len, frame_len, static_cast<int>(type));
-
-        // 写 frame header
-        memcpy(_req_data + offset, &frame_len, 4);
         int32_t mt = static_cast<int32_t>(type);
-        memcpy(_req_data + offset + 4, &mt, 4);
+        memcpy(_data + offset, &frame_len, 4);
+        memcpy(_data + offset + 4, &mt, 4);
 
-        // 公布新位置
-        _ctrl->req_channel.write_idx.store(w + frame_len, std::memory_order_release);
-        // 唤醒对端
-        notify_req();
-    }
+        // release：保证上面的帧头写完，对端 acquire 才能看到
+        _ch->write_idx.store(_start + prefix_len + frame_len, std::memory_order_release);
+        // 发布成功恰好通知一次；通知失败不回滚已发布的帧
+        if (_is_request)
+            _owner->notify_req();
+        else
+            _owner->notify_resp();
 
-    std::span<char> ShmChannel::resp_write_ptr()
-    {
-        uint64_t w = _ctrl->resp_channel.write_idx.load(std::memory_order_relaxed);
-        uint64_t r = _ctrl->resp_channel.read_idx.load(std::memory_order_acquire);
-        uint64_t ds = _ctrl->resp_channel.data_size;
-        uint64_t used  = w - r;
-        uint64_t avail = ds - used;
-        if (avail < 8)
-        {
-            LCZ_DEBUG("resp_write_ptr: ring buffer full (avail=%lu)", avail);
-            return {};
-        }
-        uint64_t offset = w % ds;
-        uint64_t contig = ds - offset;
-        uint64_t body_contig = std::min(avail, contig);
-        if (body_contig <= 8)
-        {
-            LCZ_DEBUG("resp_write_ptr: not enough contiguous space for header+body");
-            return {};
-        }
-        LCZ_DEBUG("resp_write_ptr: w=%lu r=%lu offset=%lu contig_avail=%zu", w, r, offset, static_cast<size_t>(body_contig - 8));
-        return std::span<char>(_resp_data + offset + 8, static_cast<size_t>(body_contig - 8));
-    }
-
-    void ShmChannel::resp_commit(size_t body_len, MsgType type)
-    {
-        uint64_t w  = _ctrl->resp_channel.write_idx.load(std::memory_order_relaxed);
-        uint64_t ds = _ctrl->resp_channel.data_size;
-        uint64_t offset = w % ds;
-        uint32_t frame_len = static_cast<uint32_t>(8 + body_len);
-
-        LCZ_DEBUG("resp_commit: offset=%lu body_len=%zu frame_len=%u type=%d",
-                  offset, body_len, frame_len, static_cast<int>(type));
-
-        memcpy(_resp_data + offset, &frame_len, 4);
-        int32_t mt = static_cast<int32_t>(type);
-        memcpy(_resp_data + offset + 4, &mt, 4);
-
-        _ctrl->resp_channel.write_idx.store(w + frame_len, std::memory_order_release);
-        notify_resp();
+        _active = false;
+        _owner = nullptr;
+        _ch = nullptr;
+        _lock.unlock();
+        return true;
     }
 
 } // namespace lcz_rpc

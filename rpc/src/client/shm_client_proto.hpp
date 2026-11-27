@@ -1,6 +1,6 @@
 #pragma once
 // shm_client_proto.hpp — SHM + Protobuf 零拷贝 Client
-// 写端: req_write_ptr → SerializeToArray 直接进 ring buffer（零拷贝）
+// 写端: reserve → SerializeToArray 直接进 ring buffer（零拷贝）
 // 读端: read_response_view → ParseFromArray（protobuf 紧凑二进制，直接从 ring 解析）
 
 #include "general/abstract.hpp"
@@ -75,7 +75,7 @@ namespace lcz_rpc
             LCZ_INFO("[ShmClientProto] connected, shm=%s", _shm_name.c_str());
         }
 
-        // 零拷贝发送：req_write_ptr → SerializeToArray 直接写入 ring buffer
+        // 零拷贝发送：reserve → SerializeToArray 直接写入 ring buffer
         bool send(const BaseMessage::ptr &msg) override
         {
             auto req = std::dynamic_pointer_cast<ProtoRpcRequest>(msg);
@@ -110,37 +110,34 @@ namespace lcz_rpc
                 return false;
             }
 
-            std::span<char> buf = _channel.req_write_ptr();
-            if (!buf.empty() && buf.size() >= req->byteSize())
+            // 零拷贝发送：reserve 出连续 body 区，SerializeToArray 直接写进 ring
+            auto res = _channel.reserve_request(req->byteSize(), _write_wait_ms);
+            if (!res)
             {
-                req->serializeToArray(buf);
-                _channel.req_commit(req->byteSize(), MsgType::REQ_RPC_PROTO);
-            }
-            else
-            {
-                // fallback: string copy
-                std::string body = req->serialize();
-                if (!_channel.write_request(body, MsgType::REQ_RPC_PROTO, _write_wait_ms))
+                if (_conn)
                 {
-                    if (_conn)
+                    if (!_channel.is_open())
                     {
-                        if (!_channel.is_open())
-                        {
-                            _conn->setLastSendError(RpcError::CONN_CLOSED);
-                            _conn->markDead();
-                        }
-                        else
-                        {
-                            // ring 满/等待超时：本地过载，可退避，不计熔断
-                            _conn->setLastSendError(RpcError::BACKOFF);
-                        }
+                        _conn->setLastSendError(RpcError::CONN_CLOSED);
+                        _conn->markDead();
                     }
-                    return false;
+                    else
+                    {
+                        // ring 满/等待超时：本地过载，可退避，不计熔断
+                        _conn->setLastSendError(RpcError::BACKOFF);
+                    }
                 }
-                // write_request 发布成功后已通知一次
-                return true;
+                return false;
             }
-            // req_commit 内部已调 notify_req；调用方不再补通知
+            const size_t body_len = req->byteSize();
+            if (!req->serializeToArray(res->body()) ||
+                !res->commit(body_len, MsgType::REQ_RPC_PROTO))
+            {
+                if (_conn)
+                    _conn->setLastSendError(RpcError::SERVICE_ERROR);
+                return false;
+            }
+            // commit 发布成功后已通知一次，调用方不再补通知
             return true;
         }
 

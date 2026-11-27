@@ -1,6 +1,6 @@
 #pragma once
 // shm_server_proto.hpp — SHM + Protobuf 零拷贝 Server（muduo EventLoopThreadPool）
-// 写端: req_write_ptr → SerializeToArray 直接进 ring buffer（零拷贝）
+// 写端: reserve → SerializeToArray 直接进 ring buffer（零拷贝）
 // 读端: read_request_view → ParseFromArray 直接从 ring 解析（不拷贝 body）
 // 线程池: muduo::net::EventLoopThreadPool + Channel 包装 req_fd
 
@@ -133,19 +133,15 @@ namespace lcz_rpc
                 if (!entry) return false; // 连接已销毁，通道句柄失效，丢弃响应
                 auto resp = std::dynamic_pointer_cast<ProtoRpcResponse>(msg);
                 if (!resp) return false;
-                std::span<char> buf = entry->channel.resp_write_ptr();
-                if (!buf.empty() && buf.size() >= resp->byteSize()) {
-                    resp->serializeToArray(buf);
-                    entry->channel.resp_commit(resp->byteSize(), MsgType::RSP_RPC_PROTO);
-                } else {
-                    std::string body = resp->serialize();
-                    if (!entry->channel.write_response(body, MsgType::RSP_RPC_PROTO))
-                    {
-                        LCZ_ERROR("[ShmServerProto] write_response failed, response dropped, id=%s", msg->rid().c_str());
-                        return false;
-                    }
+                auto res = entry->channel.reserve_response(resp->byteSize());
+                const size_t body_len = resp->byteSize();
+                if (!res || !resp->serializeToArray(res->body()) ||
+                    !res->commit(body_len, MsgType::RSP_RPC_PROTO))
+                {
+                    LCZ_ERROR("[ShmServerProto] response write failed, response dropped, id=%s", msg->rid().c_str());
+                    return false;
                 }
-                // resp_commit / write_response 发布成功后已各自通知一次
+                // commit 发布成功后已通知一次，调用方不再补 notify
                 return true; });
                 entry->conn = conn;
                 if (_cb_connection)

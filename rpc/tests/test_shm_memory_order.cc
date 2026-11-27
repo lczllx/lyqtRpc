@@ -1,6 +1,4 @@
-// =============================================================================
 // test_shm_memory_order.cc — SHM ring 的内存序验证（跨线程 + 跨进程）
-// -----------------------------------------------------------------------------
 // 为什么单独有这一组：
 //   ring 的正确性依赖两对 release/acquire（生产者发布 write_idx、消费者发布
 //   read_idx）。x86 的 store-store / load-load 天然有序，把任一 store 改成
@@ -14,7 +12,6 @@
 //   2) 真跨进程（fork 后子进程自己 open）：两次映射、两个地址空间，双向
 //      往返，逐帧校验序号 + 长度 + 每个字节 + 校验和。写侧提前发布（先挪
 //      write_idx 再拷贝 body）会读回撕裂帧，本用例能抓到。
-// =============================================================================
 
 #include <gtest/gtest.h>
 #include <atomic>
@@ -89,10 +86,8 @@ namespace
     using Clock = std::chrono::steady_clock;
 }
 
-// -----------------------------------------------------------------------------
-// §1 同映射双线程：TSan 下检查发布是否真的建立了 happens-before
-// -----------------------------------------------------------------------------
-// 生产者交替走两条发送路径（write_request 与 req_write_ptr/req_commit），
+// 1. 同映射双线程：TSan 下检查发布是否真的建立了 happens-before
+// 生产者交替走两条发送路径（write_request 与 reserve/commit），
 // 两条都在环形区边界上覆盖到跳过帧；消费者逐帧校验。
 TEST(ShmMemoryOrderTest, TwoThreadsSameMappingPreserveFrames)
 {
@@ -121,18 +116,12 @@ TEST(ShmMemoryOrderTest, TwoThreadsSameMappingPreserveFrames)
             }
             else
             {
-                // 零拷贝路径：body 直接写进 ring，req_commit 里 release 发布
-                std::span<char> span = ch.req_write_ptr();
-                if (span.size() >= body.size())
+                // 零拷贝路径：body 直接写进 ring，commit 里 release 发布
+                auto res = ch.reserve_request(body.size(), 100);
+                if (res)
                 {
-                    memcpy(span.data(), body.data(), body.size());
-                    ch.req_commit(body.size(), MsgType::REQ_RPC_PROTO);
-                    ok = true;
-                }
-                else
-                {
-                    // 尾部连续空间放不下：交给普通路径写跳过帧
-                    ok = ch.write_request(body, MsgType::REQ_RPC_PROTO, 100);
+                    memcpy(res->body().data(), body.data(), body.size());
+                    ok = res->commit(body.size(), MsgType::REQ_RPC_PROTO);
                 }
             }
             if (!ok)
@@ -179,9 +168,7 @@ TEST(ShmMemoryOrderTest, TwoThreadsSameMappingPreserveFrames)
     shm_unlink(name.c_str());
 }
 
-// -----------------------------------------------------------------------------
-// §2 真跨进程：两次映射、两个地址空间，双向往返
-// -----------------------------------------------------------------------------
+// 2. 真跨进程：两次映射、两个地址空间，双向往返
 // 父进程 create 后 fork；子进程自己 open（独立页表），消费请求并原样回显响应。
 // 父进程逐条 ping-pong，避免把 ring 灌满。逐帧校验内容和顺序。
 TEST(ShmMemoryOrderTest, CrossProcessBothDirections)

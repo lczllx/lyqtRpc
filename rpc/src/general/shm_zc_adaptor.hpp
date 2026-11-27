@@ -1,25 +1,19 @@
 #pragma once
-// =============================================================================
 // shm_zc_adaptor.hpp — SHM 零拷贝序列化适配层
-// =============================================================================
 // RingBufAllocator: FlatBufferBuilder 的自定义分配器，直接写入 ring buffer
 // ShmZcReader:      零拷贝读取，从 body 字节流直接映射 FlatBuffers 对象
 //
 // 使用示例：
-//   // 写端（零拷贝）：
-//   size_t contig;
-//   std::span<char> buf = channel.req_write_ptr();
-//   RingBufAllocator alloc(buf);
-//   flatbuffers::FlatBufferBuilder builder(contig, &alloc, false, contig);
-//   // ... build FlatBuffer (分配发生在 ring buffer 上) ...
-//   builder.Finish(root);
-//   channel.req_commit(builder.GetSize(), MsgType::REQ_RPC_FLAT);
+//   // 写端（零拷贝）：预留连续 body 区 → 直接写入 → commit 发布
+//   auto res = channel.reserve_request(body_size);
+//   if (!res) return false;
+//   std::span<char> body = res->body();
+//   res->commit(body_size, MsgType::REQ_RPC_FLAT);
 //
 //   // 读端（零拷贝）：
 //   ShmZcReader reader(body);
 //   auto* req = reader.as<lcz_rpc::fb::RpcRequest>();
 //   std::string id = req->id()->str();  // 无 deserialize
-// =============================================================================
 
 #include <cstddef>
 #include <cstdint>
@@ -36,7 +30,7 @@
 namespace lcz_rpc
 {
 
-    // ====== Ring Buffer 分配器 =====================================================
+    // Ring Buffer 分配器
     // 注入 FlatBufferBuilder，使序列化输出直接写入 ring buffer 的 body 区域
     class RingBufAllocator : public flatbuffers::Allocator
     {
@@ -70,7 +64,7 @@ namespace lcz_rpc
         size_t _offset = 0;
     };
 
-    // ====== 零拷贝读取辅助 ==========================================================
+    // 零拷贝读取辅助
     // 从 read_request_view/read_response_view 拿到的 body 构造，
     // 直接 cast 为 FlatBuffers 对象，无 deserialize 开销、也不拷贝 body
     // FlatBuffers 生成的 Table 类型。flatc 生成的表是 : private ::flatbuffers::Table

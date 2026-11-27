@@ -14,6 +14,7 @@
 #include <sys/eventfd.h>
 #include <fcntl.h>
 #include <thread>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -891,6 +892,189 @@ TEST_F(ShmChannelTest, ReadViewRejectsCorruptFrameLen) {
         ch.destroy();
         shm_unlink(name.c_str());
     }
+}
+
+// 9. 预留/提交：reserve 到 commit 之间不发布，commit 校验身份与长度
+
+// reserve → 写 body → commit → 对端读到完整帧
+TEST_F(ShmChannelTest, ReserveCommitRoundtrip) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_rsv_basic", 256, 256));
+
+    auto res = ch.reserve_request(16);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->capacity(), 16u);
+    memset(res->body().data(), 'a', res->body().size());
+    ASSERT_TRUE(res->commit(16, MsgType::REQ_RPC_PROTO));
+
+    std::string body; MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(body, std::string(16, 'a'));
+    ch.destroy();
+}
+
+// commit 长度超过 reserve 的容量：失败且不发布，ring 还能继续用
+TEST_F(ShmChannelTest, CommitRejectsBodyLargerThanReservation) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_rsv_oversize_commit", 256, 256));
+
+    auto res = ch.reserve_request(64);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_FALSE(res->commit(65, MsgType::REQ_RPC_PROTO));
+
+    ASSERT_TRUE(ch.write_request("ok", MsgType::REQ_RPC_PROTO));
+    std::string body; MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(body, "ok");
+    EXPECT_FALSE(ch.read_request(body, type));
+    ch.destroy();
+}
+
+// 同一 reservation commit 两次：第二次失败，只产生一帧
+TEST_F(ShmChannelTest, DoubleCommitPublishesOnce) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_rsv_double_commit", 256, 256));
+
+    auto res = ch.reserve_request(8);
+    ASSERT_TRUE(res.has_value());
+    ASSERT_TRUE(res->commit(8, MsgType::REQ_RPC_PROTO));
+    EXPECT_FALSE(res->commit(8, MsgType::REQ_RPC_PROTO));
+
+    std::string body; MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_FALSE(ch.read_request(body, type));
+    ch.destroy();
+}
+
+// move 之后从 moved-from 对象 commit：失败；新对象正常发布
+TEST_F(ShmChannelTest, MovedFromReservationCannotCommit) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_rsv_move", 256, 256));
+
+    auto src = ch.reserve_request(8);
+    ASSERT_TRUE(src.has_value());
+    auto dst = std::move(*src);
+    EXPECT_FALSE(src->commit(8, MsgType::REQ_RPC_PROTO));
+
+    memset(dst.body().data(), 'm', dst.body().size());
+    ASSERT_TRUE(dst.commit(8, MsgType::REQ_RPC_PROTO));
+
+    std::string body; MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(body, std::string(8, 'm'));
+    ch.destroy();
+}
+
+// abort / 析构未 commit：消费者看不到任何帧
+TEST_F(ShmChannelTest, AbortedReservationIsNotPublished) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_rsv_abort", 256, 256));
+
+    auto res = ch.reserve_request(8);
+    ASSERT_TRUE(res.has_value());
+    res->abort();
+    EXPECT_FALSE(res->commit(8, MsgType::REQ_RPC_PROTO));
+
+    {
+        auto dangling = ch.reserve_request(8);
+        ASSERT_TRUE(dangling.has_value());
+        memset(dangling->body().data(), 'z', dangling->body().size());
+    } // 析构不 commit
+
+    std::string body; MsgType type;
+    EXPECT_FALSE(ch.read_request(body, type));
+    ASSERT_TRUE(ch.write_request("later", MsgType::REQ_RPC_PROTO));
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(body, "later");
+    ch.destroy();
+}
+
+// 另一个映射先发布：commit 发现 write_idx 已移动，失败且不破坏对方帧
+TEST_F(ShmChannelTest, CommitDetectsForeignWriter) {
+    ShmChannel creator, opener;
+    ASSERT_TRUE(creator.create("/test_shm_rsv_foreign", 256, 256));
+    ASSERT_TRUE(opener.open("/test_shm_rsv_foreign"));
+
+    auto res = creator.reserve_request(16);
+    ASSERT_TRUE(res.has_value());
+    ASSERT_TRUE(opener.write_request("x", MsgType::REQ_RPC_PROTO));
+
+    EXPECT_FALSE(res->commit(16, MsgType::REQ_RPC_PROTO));
+
+    std::string body; MsgType type;
+    ASSERT_TRUE(opener.read_request(body, type));
+    EXPECT_EQ(body, "x");
+    opener.destroy();
+    creator.destroy();
+}
+
+// 单帧超过 ring 容量：reserve 立即失败，不进入等待
+TEST_F(ShmChannelTest, ReserveRejectsOversizeCapacity) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_rsv_oversize_cap", 64, 64));
+    EXPECT_FALSE(ch.reserve_request(57).has_value()); // 8 + 57 > 64
+    ch.destroy();
+}
+
+// 环尾连续空间不够但总量够：跳过尾部，返回从头部开始的连续 span
+TEST_F(ShmChannelTest, ReserveAtRingTailSkipsAndReturnsContiguousSpan) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_rsv_wrap", 128, 128));
+    ASSERT_TRUE(ch.write_request(std::string(100, 'a'), MsgType::REQ_RPC_PROTO));
+
+    std::string body; MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+
+    auto res = ch.reserve_request(32);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->capacity(), 32u);
+    EXPECT_EQ(res->start_index() % 128, 0u); // 整帧从头部开始
+    memset(res->body().data(), 'b', res->body().size());
+    ASSERT_TRUE(res->commit(32, MsgType::REQ_RPC_PROTO));
+
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(body, std::string(32, 'b'));
+    ch.destroy();
+}
+
+// 环满且 wait=0：立即失败，ring 内容不变
+TEST_F(ShmChannelTest, ReserveFullRingWithoutWaitFails) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_rsv_full", 64, 64));
+    ASSERT_TRUE(ch.write_request(std::string(56, 'x'), MsgType::REQ_RPC_PROTO));
+
+    EXPECT_FALSE(ch.reserve_request(8, 0).has_value());
+
+    std::string body; MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(body, std::string(56, 'x'));
+    ch.destroy();
+}
+
+// 环满但预算够：消费者腾出空间后 reserve 成功
+TEST_F(ShmChannelTest, ReserveWaitsForConsumerToFreeSpace) {
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create("/test_shm_rsv_wait", 64, 64));
+    ASSERT_TRUE(ch.write_request(std::string(56, 'x'), MsgType::REQ_RPC_PROTO));
+
+    std::atomic<bool> committed{false};
+    std::thread producer([&] {
+        auto res = ch.reserve_request(8, 500);
+        if (!res)
+            return;
+        memset(res->body().data(), 'y', res->body().size());
+        committed.store(res->commit(8, MsgType::REQ_RPC_PROTO));
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::string body; MsgType type;
+    ASSERT_TRUE(ch.read_request(body, type)); // 消费第一帧，腾出空间
+    producer.join();
+
+    EXPECT_TRUE(committed.load());
+    ASSERT_TRUE(ch.read_request(body, type));
+    EXPECT_EQ(body, std::string(8, 'y'));
+    ch.destroy();
 }
 
 // 通知职责：公开写操作发布成功后恰好通知一次，调用方不再补通知

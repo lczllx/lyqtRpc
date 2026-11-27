@@ -1,15 +1,12 @@
-// =============================================================================
 // test_shm_fault.cc — SHM 传输的故障注入用例
-// -----------------------------------------------------------------------------
 // 与 test_shm_channel.cc 的分工：那边用手工构造的共享内存段模拟错误状态
 // （错误 magic、creator_pid 已死等），这里只制造真实进程故障：
 //   对端崩溃：创建者被 SIGKILL，既不撤 ready 也不清理段
-//   半写：    生产者拿到 write_ptr 写了一半就死，没有 commit（write_idx 不前进）
+//   半写：    生产者 reserve 后写了一半就死，没有 commit（write_idx 不前进）
 //   残留段：  崩溃进程留下的 ready=true 段，新 create 必须能回收并正常使用
 //   队列满：  服务端 handler 阻塞不排空 → ShmClient::send 返回 BACKOFF，恢复后可用
 //   notify 丢失：服务端写入响应但不写 eventfd，客户端靠 500ms 超时轮询仍能收到
 // 内存序相关的故障（发布顺序、跨进程可见性）见 test_shm_memory_order.cc。
-// =============================================================================
 
 #include <gtest/gtest.h>
 #include <atomic>
@@ -62,9 +59,7 @@ namespace
     }
 }
 
-// -----------------------------------------------------------------------------
-// §1 创建者被杀：段无人清理，新 create 必须能回收（真实崩溃，不是合成 pid）
-// -----------------------------------------------------------------------------
+// 1. 创建者被杀：段无人清理，新 create 必须能回收（真实崩溃，不是合成 pid）
 TEST(ShmFaultTest, CrashedCreatorSegmentIsReclaimed)
 {
     const std::string name = shm_name("crash_reclaim");
@@ -101,9 +96,7 @@ TEST(ShmFaultTest, CrashedCreatorSegmentIsReclaimed)
     shm_unlink(name.c_str());
 }
 
-// -----------------------------------------------------------------------------
-// §2 已连接的客户端：创建者被 SIGKILL 后必须判定对端死亡
-// -----------------------------------------------------------------------------
+// 2. 已连接的客户端：创建者被 SIGKILL 后必须判定对端死亡
 TEST(ShmFaultTest, OpenClientDetectsCreatorCrash)
 {
     const std::string name = shm_name("peer_crash");
@@ -149,9 +142,7 @@ TEST(ShmFaultTest, OpenClientDetectsCreatorCrash)
     shm_unlink(name.c_str());
 }
 
-// -----------------------------------------------------------------------------
-// §3 半写：生产者写了 body 却没提交，对端不能看到撕裂帧，段还能继续用
-// -----------------------------------------------------------------------------
+// 3. 半写：生产者写了 body 却没提交，对端不能看到撕裂帧，段还能继续用
 TEST(ShmFaultTest, HalfWrittenFrameIsNotPublished)
 {
     const std::string name = shm_name("half_write");
@@ -169,12 +160,11 @@ TEST(ShmFaultTest, HalfWrittenFrameIsNotPublished)
             _exit(2);
         // 零拷贝路径：body 直接写进 ring，commit 之前 write_idx 不前进。
         // 这里写满一半内容就退出，模拟发布前崩溃。
-        std::span<char> span = producer.req_write_ptr();
-        if (span.empty())
+        auto res = producer.reserve_request(1024);
+        if (!res)
             _exit(3);
-        const size_t n = std::min(span.size(), static_cast<size_t>(1024));
-        memset(span.data(), 0xAB, n);
-        _exit(0); // 不调用 req_commit()
+        memset(res->body().data(), 0xAB, res->body().size());
+        _exit(0); // 不 commit：预留随进程退出作废
     }
 
     int status = 0;
@@ -197,9 +187,7 @@ TEST(ShmFaultTest, HalfWrittenFrameIsNotPublished)
     shm_unlink(name.c_str());
 }
 
-// -----------------------------------------------------------------------------
-// §4 notify 丢失（响应方向）：服务端写进 ring 但不写 eventfd，客户端仍要收到
-// -----------------------------------------------------------------------------
+// 4. notify 丢失（响应方向）：服务端写进 ring 但不写 eventfd，客户端仍要收到
 // 用真实 ShmClient + 一个只做握手的假服务端，避免为了丢通知去改生产代码。
 TEST(ShmFaultTest, ClientReceivesResponseWithoutNotify)
 {
@@ -270,7 +258,8 @@ TEST(ShmFaultTest, ClientReceivesResponseWithoutNotify)
 
     {
         std::unique_lock<std::mutex> lk(mtx);
-        EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(3), [&] { return got_response; }));
+        EXPECT_TRUE(cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(3),
+                                  [&] { return got_response; }));
     }
     EXPECT_EQ(result, 7);
 
@@ -281,9 +270,7 @@ TEST(ShmFaultTest, ClientReceivesResponseWithoutNotify)
     unlink(path.c_str());
 }
 
-// -----------------------------------------------------------------------------
-// §5 队列满（端到端）：handler 阻塞不排空 → send 返回 BACKOFF，恢复后继续可用
-// -----------------------------------------------------------------------------
+// 5. 队列满（端到端）：handler 阻塞不排空 → send 返回 BACKOFF，恢复后继续可用
 TEST(ShmFaultTest, ClientSendReportsBackoffWhenRingFull)
 {
     const std::string name = shm_name("full_ring");
@@ -322,7 +309,8 @@ TEST(ShmFaultTest, ClientSendReportsBackoffWhenRingFull)
     ASSERT_TRUE(client.send(make_request("first")));
     {
         std::unique_lock<std::mutex> lk(mtx);
-        ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(2), [&] { return entered; }));
+        ASSERT_TRUE(cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(2),
+                                  [&] { return entered; }));
     }
 
     // 服务端不排空：一直发到本地 ring 满，send 必须把本地过载报给调用方
@@ -356,9 +344,8 @@ TEST(ShmFaultTest, ClientSendReportsBackoffWhenRingFull)
 
     {
         std::unique_lock<std::mutex> lk(mtx);
-        EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(3), [&] {
-            return seen.count("after-release") > 0;
-        }));
+        EXPECT_TRUE(cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(3),
+                                  [&] { return seen.count("after-release") > 0; }));
     }
 
     client.shutdown();

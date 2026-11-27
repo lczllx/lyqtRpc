@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <memory>
+#include <optional>
 
 #include "abstract.hpp"
 #include "message.hpp"
@@ -110,7 +111,7 @@ namespace lcz_rpc
         bool write_response(std::string_view body, MsgType type, int wait_ms = SHM_RESPONSE_WAIT_MS);
         bool read_response(std::string &body, MsgType &type);
 
-        // 零拷贝读视图（与 write_ptr 对称）
+        // 零拷贝读视图（与 WriteReservation 对称）
         // body 直接指向 ring 内已提交的帧，不做拷贝；read_idx 在 release 前停在
         // 该帧起点，生产者据此认为这块内存仍被占用，不会覆盖它。
         // 契约：同一方向 read → release 必须成对；未 release 时再次 read 返回 false
@@ -178,12 +179,97 @@ namespace lcz_rpc
                    _resp_notify_broken.load(std::memory_order_relaxed);
         }
 
-        // 缓冲指针（FlatBuffers/Protobuf 零拷贝写入用）
-        // 返回可写 body 区 span（空 span = 无可写连续空间），8 字节 frame header 由内部预留
-        std::span<char> req_write_ptr();
-        std::span<char> resp_write_ptr();
-        void req_commit(size_t body_len, MsgType type);  // 写完提交游标 + 恰好一次 notify_req()
-        void resp_commit(size_t body_len, MsgType type); // 同上，响应方向
+        // 零拷贝写预留（FlatBuffers/Protobuf 直接写入 ring 用）
+        // reserve → 写 body() → commit；未 commit 的数据对消费者完全不可见。
+        // 同一方向的写入被该方向的写锁串行化，reserve 到 commit 期间持锁。
+        class WriteReservation
+        {
+        public:
+            WriteReservation(WriteReservation &&other) noexcept
+                : _owner(other._owner), _ch(other._ch), _data(other._data),
+                  _is_request(other._is_request), _start(other._start),
+                  _publish_from(other._publish_from), _capacity(other._capacity),
+                  _active(other._active), _lock(std::move(other._lock))
+            {
+                other._active = false;
+                other._owner = nullptr;
+                other._ch = nullptr;
+            }
+
+            WriteReservation &operator=(WriteReservation &&other) noexcept
+            {
+                if (this == &other)
+                    return *this;
+                abort(); // 目标上未提交的预留直接作废
+                _owner = other._owner;
+                _ch = other._ch;
+                _data = other._data;
+                _is_request = other._is_request;
+                _start = other._start;
+                _publish_from = other._publish_from;
+                _capacity = other._capacity;
+                _active = other._active;
+                _lock = std::move(other._lock);
+                other._active = false;
+                other._owner = nullptr;
+                other._ch = nullptr;
+                return *this;
+            }
+
+            ~WriteReservation() { abort(); }
+
+            // 从帧头之后开始，长度 == capacity()；commit_at 带 prefix 时不用这个指针
+            std::span<char> body() const
+            {
+                if (!_active || !_ch)
+                    return {};
+                return {_data + _start % _ch->data_size + 8, _capacity};
+            }
+            size_t capacity() const { return _capacity; }
+            // 帧头位置（环尾跳过之后），body 从 start_index + 8 开始
+            uint64_t start_index() const { return _start; }
+
+            // 成功：写帧头、release 发布 write_idx、恰好通知对端一次
+            bool commit(size_t body_len, MsgType type) { return commit_at(0, body_len, type); }
+            // prefix_len 为帧头前的空隙长度（PAD 帧用），只能是 0 或 >= 8
+            bool commit_at(size_t prefix_len, size_t body_len, MsgType type);
+
+            // 放弃预留：不写帧头、不推进 write_idx、不通知
+            void abort()
+            {
+                if (_lock.owns_lock())
+                    _lock.unlock();
+                _active = false;
+                _owner = nullptr;
+                _ch = nullptr;
+            }
+
+        private:
+            friend class ShmChannel;
+
+            WriteReservation(ShmChannel *owner, ShmRingBuf *ch, char *data_base,
+                             bool is_request, uint64_t start, uint64_t publish_from,
+                             size_t capacity, std::unique_lock<std::mutex> lock)
+                : _owner(owner), _ch(ch), _data(data_base), _is_request(is_request),
+                  _start(start), _publish_from(publish_from), _capacity(capacity),
+                  _active(true), _lock(std::move(lock)) {}
+
+            ShmChannel *_owner = nullptr;
+            ShmRingBuf *_ch = nullptr;
+            char *_data = nullptr;
+            bool _is_request = false;
+            uint64_t _start = 0;        // 帧头逻辑位置
+            uint64_t _publish_from = 0; // reserve 时的 write_idx（commit 时校验未被改动）
+            size_t _capacity = 0;       // body 区可用字节数
+            bool _active = false;
+            std::unique_lock<std::mutex> _lock; // 从 reserve 到 commit/abort 持写锁
+        };
+
+        // body_capacity 超过单帧上限或 ring 容量：立即失败（重试不会变好）
+        std::optional<WriteReservation> reserve_request(
+            size_t body_capacity, int wait_ms = SHM_REQUEST_WAIT_MS);
+        std::optional<WriteReservation> reserve_response(
+            size_t body_capacity, int wait_ms = SHM_RESPONSE_WAIT_MS);
 
         // 生命周期
         ~ShmChannel();
@@ -195,9 +281,10 @@ namespace lcz_rpc
         // munmap → close → shm_unlink（仅 creator）
 
     private:
-        // 内部读写，被四个公开方法委托
-        bool write_to(ShmRingBuf &ch, char *data_base,
-                      std::string_view body, MsgType type, int wait_ms);
+        // 内部读写，被公开方法委托
+        std::optional<WriteReservation> reserve(ShmRingBuf &ch, char *data_base,
+                                                std::mutex &mtx, bool is_request,
+                                                size_t body_capacity, int wait_ms);
         bool read_from(ShmRingBuf &ch, char *data_base,
                        std::string &body, MsgType &type);
 
@@ -252,5 +339,8 @@ namespace lcz_rpc
         std::atomic<bool> _req_notify_broken{false};
         std::atomic<bool> _resp_notify_broken{false};
         bool _is_creator = false;
+        // 本进程内写者互斥：reserve 到 commit 持对应方向的锁，跨进程仍是 SPSC
+        std::mutex _write_req_mtx;
+        std::mutex _write_resp_mtx;
     };
 }
