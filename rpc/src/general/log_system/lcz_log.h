@@ -27,16 +27,36 @@ inline const Logger::ptr &getrootLogger() {
 
 }  // namespace lcz
 
-#define LCZ_DEBUG(fmt, ...) lcz::getrootLogger()->Debug(__FILE__, static_cast<size_t>(__LINE__), fmt, ##__VA_ARGS__)
-#define LCZ_INFO(fmt, ...)  lcz::getrootLogger()->Info(__FILE__, static_cast<size_t>(__LINE__), fmt, ##__VA_ARGS__)
-#define LCZ_WARN(fmt, ...)  lcz::getrootLogger()->Warn(__FILE__, static_cast<size_t>(__LINE__), fmt, ##__VA_ARGS__)
-#define LCZ_ERROR(fmt, ...) lcz::getrootLogger()->Error(__FILE__, static_cast<size_t>(__LINE__), fmt, ##__VA_ARGS__)
-#define LCZ_FATAL(fmt, ...) lcz::getrootLogger()->Fatal(__FILE__, static_cast<size_t>(__LINE__), fmt, ##__VA_ARGS__)
-
-// #define LCZ_DEBUG(fmt, ...) \
-//     if (lcz::LogLevel::value::DEBUG < lcz::getrootLogger()->l()) {} \
-//     else lcz::getrootLogger()->Debug(__FILE__, __LINE__, fmt, ##__VA_ARGS__)
-
-// #define LCZ_INFO(fmt, ...) \
-//     if (lcz::LogLevel::value::INFO < lcz::getrootLogger()->level()) {} \
-//     else lcz::getrootLogger()->Info(__FILE__, __LINE__, fmt, ##__VA_ARGS__)
+// 级别检查放在宏里：被关闭的级别不在调用点构造 fmt 的 std::string。
+// Logger 的 fmt 形参是 const std::string&，字面量在参数传递时就会分配，
+// 函数体内的级别检查只能跳过格式化，跳不过这次堆分配。
+#define LCZ_DEBUG(fmt, ...)                                                     \
+    do {                                                                        \
+        if (lcz::getrootLogger()->shouldLog(lcz::LogLevel::value::DEBUG))       \
+            lcz::getrootLogger()->Debug(__FILE__, static_cast<size_t>(__LINE__), \
+                                        fmt, ##__VA_ARGS__);                    \
+    } while (0)
+#define LCZ_INFO(fmt, ...)                                                      \
+    do {                                                                        \
+        if (lcz::getrootLogger()->shouldLog(lcz::LogLevel::value::INFO))        \
+            lcz::getrootLogger()->Info(__FILE__, static_cast<size_t>(__LINE__),  \
+                                       fmt, ##__VA_ARGS__);                     \
+    } while (0)
+#define LCZ_WARN(fmt, ...)                                                      \
+    do {                                                                        \
+        if (lcz::getrootLogger()->shouldLog(lcz::LogLevel::value::WARN))        \
+            lcz::getrootLogger()->Warn(__FILE__, static_cast<size_t>(__LINE__),  \
+                                       fmt, ##__VA_ARGS__);                     \
+    } while (0)
+#define LCZ_ERROR(fmt, ...)                                                     \
+    do {                                                                        \
+        if (lcz::getrootLogger()->shouldLog(lcz::LogLevel::value::ERROR))       \
+            lcz::getrootLogger()->Error(__FILE__, static_cast<size_t>(__LINE__), \
+                                        fmt, ##__VA_ARGS__);                    \
+    } while (0)
+#define LCZ_FATAL(fmt, ...)                                                     \
+    do {                                                                        \
+        if (lcz::getrootLogger()->shouldLog(lcz::LogLevel::value::FATAL))       \
+            lcz::getrootLogger()->Fatal(__FILE__, static_cast<size_t>(__LINE__), \
+                                        fmt, ##__VA_ARGS__);                    \
+    } while (0)

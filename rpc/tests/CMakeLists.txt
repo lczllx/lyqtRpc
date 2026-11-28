@@ -12,6 +12,7 @@
 #   test_message_factory_exhaustive.cc  12 种合法 MsgType 表驱动
 #   test_message_checks.cc     check() 负例
 #   test_err_reason.cc         errReason 文案
+#   test_log_macro.cc          LCZ_* 日志宏调用点级别检查（关闭级别不求值实参）
 #   test_rate_limiter.cc        TokenBucket 令牌桶限流器
 #   test_serializer.cc          ISerializer / ProtobufSerializer 编解码
 #   test_shm_channel.cc         ShmChannel 共享内存单进程闭环
@@ -44,6 +45,7 @@ add_executable(lcz_rpc_unit_tests
   test_message_factory_exhaustive.cc
   test_message_checks.cc
   test_err_reason.cc
+  test_log_macro.cc
   test_rate_limiter.cc
   test_serializer.cc
   test_shm_channel.cc

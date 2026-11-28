@@ -547,9 +547,19 @@ public:
         return _logger_name; 
     }
 
+    LogLevel::value getLevel() const {
+        return _limit_level.load();
+    }
+
     // 新增：运行时修改日志级别（线程安全）
     void setLevel(lcz::LogLevel::value level) {
         _limit_level.store(level);
+    }
+
+    // 供日志宏在调用点提前判断：fmt 形参是 const std::string&，字面量在参数
+    // 传递时就会构造 std::string；函数体内的级别检查省不掉这次分配。
+    bool shouldLog(LogLevel::value level) const {
+        return !(level < _limit_level.load());
     }
 
     void Debug(std::string_view file, size_t line, const std::string& fmt, ...)
