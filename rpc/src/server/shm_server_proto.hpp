@@ -203,7 +203,8 @@ namespace lcz_rpc
                             ++it;
                         }
                     } });
-                loop->quit();
+                // 不在这里单独 quit()：上面 runInLoop 的唤醒已经能让 loop 处理清理，
+                // 退出交给 ~EventLoopThread 在锁内完成，调用方不再和 ~EventLoop 竞争。
                 w.thread.reset(); // join：返回后 w.loop 指向已销毁的 EventLoop
                 w.loop = nullptr;
             }

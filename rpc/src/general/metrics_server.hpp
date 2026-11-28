@@ -32,6 +32,8 @@
 #include <unistd.h>
 #include <thread>
 #include <atomic>
+#include <mutex>
+#include <condition_variable>
 #include <sstream>
 #include <cstring>
 
@@ -49,6 +51,12 @@ namespace lcz_rpc
             {
                 if (_running.exchange(true))
                     return;
+                {
+                    // 新一轮 serve() 会重新发布 _loop；先清掉上一轮的发布状态，
+                    // 否则 stop() 会立刻越过等待、quit 掉旧的（已销毁的）loop。
+                    std::lock_guard<std::mutex> lk(_loop_mtx);
+                    _ready = false;
+                }
                 _thread = std::thread([port]()
                                       { serve(port); });
             }
@@ -58,8 +66,20 @@ namespace lcz_rpc
             static void stop()
             {
                 _running.store(false);
-                if (_loop)
-                    _loop->quit(); // 线程安全，唤醒 loop()
+                if (_thread.joinable())
+                {
+                    // start() 后立即 stop() 时 serve() 可能还没发布 _loop：此时跳过
+                    // quit 会让 loop() 永远收不到停止信号，join() 卡死。等它发布。
+                    std::unique_lock<std::mutex> lk(_loop_mtx);
+                    _loop_cv.wait(lk, []
+                                  { return _ready; });
+                    // 持锁 quit：唤醒写发生在 unlock 之前，而 serve() 的 RAII 守卫
+                    // 要先拿到同一把锁才能把 _loop 置空、之后 ~EventLoop 才 close
+                    // eventfd，因此 write 与 close 之间有明确的 happens-before。
+                    // _loop 为空说明 loop 已经正常退出（或被上一轮 stop 停过）。
+                    if (_loop)
+                        _loop->quit();
+                }
                 if (_thread.joinable())
                     _thread.join();
             }
@@ -71,7 +91,23 @@ namespace lcz_rpc
                 // EventLoop 必须在本线程构造（muduo 线程亲和性要求）
                 // 暴露给 stop() 用于跨线程 quit()
                 muduo::net::EventLoop loop;
-                _loop = &loop;
+                // 声明在 loop 之后 ⇒ 先于 loop 析构：退出时先持锁摘掉 _loop，
+                // 之后 ~EventLoop 才能 close eventfd，stop() 的唤醒写不会落在已关闭的 fd 上。
+                // 提前 return 的各条路径同样经过这里。
+                struct ClearLoop
+                {
+                    ~ClearLoop()
+                    {
+                        std::lock_guard<std::mutex> lk(_loop_mtx);
+                        _loop = nullptr;
+                    }
+                } clear_loop;
+                {
+                    std::lock_guard<std::mutex> lk(_loop_mtx);
+                    _loop = &loop;
+                    _ready = true;
+                    _loop_cv.notify_all();
+                }
 
                 // ---- 标准 socket 三件套：socket → bind → listen ----
                 int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -152,7 +188,13 @@ namespace lcz_rpc
 
             inline static std::thread _thread;              // 后台服务线程
             inline static std::atomic<bool> _running{false}; // 防重复 start 的标志
-            inline static muduo::net::EventLoop *_loop = nullptr; // 供 stop() 跨线程 quit
+            // _loop / _ready 由 _loop_mtx 保护：serve() 发布并清空，stop() 读取并 quit。
+            // 同 EventLoopThread 的握手方式——锁内 quit ⇒ 唤醒写先于 unlock，
+            // 只有拿到锁才能清空指针并进而析构 EventLoop、close eventfd。
+            inline static muduo::net::EventLoop *_loop = nullptr;
+            inline static bool _ready = false;
+            inline static std::mutex _loop_mtx;
+            inline static std::condition_variable _loop_cv;
         };
 
     } // namespace metrics
