@@ -34,6 +34,7 @@ option(LCZ_RPC_BUILD_TESTS "构建单元测试（GoogleTest，需系统已安装
 option(LCZ_RPC_SANITIZE "启用 AddressSanitizer + UndefinedBehaviorSanitizer（仅测试用，会拖慢 2~5 倍，勿用于生产）" OFF)
 option(LCZ_RPC_TSAN "启用 ThreadSanitizer（数据竞争 / 内存序检测；与 ASan 互斥，需单独建目录）" OFF)
 option(LCZ_RPC_BUILD_FUZZER "构建 libFuzzer 模糊测试目标（需 Clang，-fsanitize=fuzzer 仅 Clang 支持）" OFF)
+option(LCZ_SHM_PROFILE "启用 SHM 传输层计数器（仅供 benchmark 构建；默认 OFF，宏展开为空操作、零开销）" OFF)
 
 # ---- Sanitizers：内存错误 / 未定义行为检测 ----
 # ASan 抓越界/use-after-free/double-free/泄漏；UBSan 抓整数溢出/除零/空指针解引用。
@@ -55,6 +56,13 @@ if(LCZ_RPC_TSAN)
     add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -g)
     add_link_options(-fsanitize=thread)
     message(STATUS "Sanitizers: TSan 已启用")
+endif()
+
+# ---- SHM 传输层计数器：只在 benchmark 构建里打开（P2 性能矩阵）----
+# 宏在头文件里定义、默认展开为 ((void)0)，生产构建不引入任何原子操作。
+if(LCZ_SHM_PROFILE)
+    add_compile_options(-DLCZ_SHM_PROFILE=1)
+    message(STATUS "SHM profile counters: ON（仅 benchmark 构建使用）")
 endif()
 
 # jsoncpp：CONFIG（vcpkg）→ MODULE（apt FindJsonCpp.cmake）→ pkg-config → 手动找

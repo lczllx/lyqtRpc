@@ -56,4 +56,16 @@ if(LCZ_HAVE_FLATBUFFERS)
   target_link_libraries(shm_benchmark_client_zc PRIVATE lcz_rpc lcz_flatbuf)
   target_include_directories(shm_benchmark_client_zc PRIVATE ${FLATBUFFERS_GEN_DIR})
   set_target_properties(shm_benchmark_client_zc PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+  # P2 性能矩阵：四条路径统一客户端/服务端 + 每请求堆分配计数。
+  # 传输层计数器需要 -DLCZ_SHM_PROFILE=ON；未开时 CSV 的计数列恒为 0。
+  add_executable(shm_benchmark_matrix_client shm_benchmark_matrix_client.cc bench_alloc_counter.cc)
+  target_link_libraries(shm_benchmark_matrix_client PRIVATE lcz_rpc lcz_flatbuf)
+  target_include_directories(shm_benchmark_matrix_client PRIVATE ${FLATBUFFERS_GEN_DIR})
+  set_target_properties(shm_benchmark_matrix_client PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+  add_executable(shm_benchmark_matrix_server shm_benchmark_matrix_server.cc)
+  target_link_libraries(shm_benchmark_matrix_server PRIVATE lcz_rpc lcz_flatbuf)
+  target_include_directories(shm_benchmark_matrix_server PRIVATE ${FLATBUFFERS_GEN_DIR})
+  set_target_properties(shm_benchmark_matrix_server PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()

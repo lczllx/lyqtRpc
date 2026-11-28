@@ -45,6 +45,37 @@ namespace lcz_rpc
     static constexpr int SHM_REQUEST_WAIT_MS = 100;
     static constexpr int SHM_RESPONSE_WAIT_MS = 0;
 
+    // 性能矩阵用的传输计数器（P2）。只在 -DLCZ_SHM_PROFILE 的构建里由热路径
+    // 累加，生产构建里 LCZ_SHM_PROFILE_ADD 展开成空语句：连一次原子读都不会有。
+    // 多线程客户端共享同一份进程级计数器，所以用 relaxed 原子避免引入同步。
+    struct ShmProfileCounters
+    {
+        std::atomic<uint64_t> write_copy_frames{0}; // write_request/write_response 帧数
+        std::atomic<uint64_t> write_copy_bytes{0};  // 上述路径 memcpy 进 ring 的 body 字节
+        std::atomic<uint64_t> read_copy_frames{0};  // read_request/read_response 帧数
+        std::atomic<uint64_t> read_copy_bytes{0};   // 上述路径拷出 ring 的 body 字节
+        std::atomic<uint64_t> heap_flat_frames{0};  // 堆 builder 写 Flat 帧的次数
+        std::atomic<uint64_t> heap_flat_bytes{0};   // 堆 builder body 拷进 ring 的字节
+        std::atomic<uint64_t> pad_frames{0};        // commit_at 写出的 PAD 帧
+        std::atomic<uint64_t> pad_bytes{0};         // PAD 帧吸收的空隙字节
+        std::atomic<uint64_t> tail_skips{0};        // 生产者环尾跳过次数
+        std::atomic<uint64_t> fallbacks{0};         // Flat 直写未命中、改走堆 builder 的次数
+        std::atomic<uint64_t> notify_errors{0};     // eventfd 通知失败次数
+    };
+
+    inline ShmProfileCounters &shm_profile()
+    {
+        static ShmProfileCounters counters;
+        return counters;
+    }
+
+#ifdef LCZ_SHM_PROFILE
+#define LCZ_SHM_PROFILE_ADD(field, n) \
+    ::lcz_rpc::shm_profile().field.fetch_add((n), std::memory_order_relaxed)
+#else
+#define LCZ_SHM_PROFILE_ADD(field, n) ((void)0)
+#endif
+
     struct ShmRingBuf
     {
         std::atomic<uint64_t> write_idx{0}; // 生产者独占写（谁写谁 load relaxed）
@@ -389,6 +420,7 @@ namespace lcz_rpc
                     return true;
                 uint64_t errors =
                     _notify_errors.fetch_add(1, std::memory_order_relaxed) + 1;
+                LCZ_SHM_PROFILE_ADD(notify_errors, 1);
                 if (n < 0 && (err == EBADF || err == EPIPE))
                     broken.store(true, std::memory_order_relaxed);
                 if (errors == 1 || (errors & 1023) == 0)

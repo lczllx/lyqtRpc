@@ -72,6 +72,7 @@ namespace lcz_rpc
             }
         }
 
+        LCZ_SHM_PROFILE_ADD(fallbacks, 1);
         flatbuffers::FlatBufferBuilder builder(256);
         build_response(builder);
         std::string body(reinterpret_cast<const char *>(builder.GetBufferPointer()),

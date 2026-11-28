@@ -319,6 +319,7 @@ namespace lcz_rpc
                         static const char kZero[3] = {0, 0, 0};
                         memcpy(data_base + offset, kZero, contig);
                     }
+                    LCZ_SHM_PROFILE_ADD(tail_skips, 1);
                     return WriteReservation(this, &ch, data_base, is_request,
                                             w + contig, w, body_capacity, std::move(lock));
                 }
@@ -454,6 +455,8 @@ namespace lcz_rpc
             return false;
 
         body.assign(view.body.data(), view.body.size());
+        LCZ_SHM_PROFILE_ADD(read_copy_frames, 1);
+        LCZ_SHM_PROFILE_ADD(read_copy_bytes, view.body.size());
         type = view.type;
         release_frame_view(ch, pinned_end);
         return true;
@@ -469,7 +472,11 @@ namespace lcz_rpc
         if (!res)
             return false;
         if (!body.empty())
+        {
             memcpy(res->body().data(), body.data(), body.size());
+            LCZ_SHM_PROFILE_ADD(write_copy_frames, 1);
+            LCZ_SHM_PROFILE_ADD(write_copy_bytes, body.size());
+        }
         bool ok = res->commit(body.size(), type);
         LCZ_DEBUG("write_request result=%d", ok);
         return ok;
@@ -492,7 +499,11 @@ namespace lcz_rpc
         if (!res)
             return false;
         if (!body.empty())
+        {
             memcpy(res->body().data(), body.data(), body.size());
+            LCZ_SHM_PROFILE_ADD(write_copy_frames, 1);
+            LCZ_SHM_PROFILE_ADD(write_copy_bytes, body.size());
+        }
         bool ok = res->commit(body.size(), type);
         LCZ_DEBUG("write_response result=%d", ok);
         return ok;
@@ -957,6 +968,8 @@ namespace lcz_rpc
             int32_t pad_type = static_cast<int32_t>(MsgType::MSG_PAD);
             memcpy(_data + pad_offset, &pad_len, 4);
             memcpy(_data + pad_offset + 4, &pad_type, 4);
+            LCZ_SHM_PROFILE_ADD(pad_frames, 1);
+            LCZ_SHM_PROFILE_ADD(pad_bytes, prefix_len);
         }
 
         uint64_t offset = (_start + prefix_len) % _ch->data_size;

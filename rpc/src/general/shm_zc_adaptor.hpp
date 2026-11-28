@@ -154,6 +154,8 @@ namespace lcz_rpc
         if (!res)
             return false;
 
+        LCZ_SHM_PROFILE_ADD(heap_flat_frames, 1);
+        LCZ_SHM_PROFILE_ADD(heap_flat_bytes, body.size());
         std::span<char> dst = res->body();
         size_t mis = static_cast<size_t>(reinterpret_cast<uintptr_t>(dst.data()) &
                                          (flat_body_align - 1));
