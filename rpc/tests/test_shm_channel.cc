@@ -1,7 +1,7 @@
 // test_shm_channel.cc — 共享内存 Transport 单测
 // 总测什么：create/open 生命周期、单帧读写往返、双通道不串扰、
 //           跳过帧边界 wrap、大消息、空读返回 false、反复销毁重建不残留、
-//           零拷贝读视图（pin/release、生产者不覆盖、帧头损坏拒绝前进）、
+//           零拷贝读视图（pin/release、生产者不覆盖、帧头损坏拒绝前进/不空转）、
 //           预留/提交、通知职责、RAII FrameLease（析构/双 release/move/异常）。
 // 不测什么：跨进程 / 多线程内存序（见 test_shm_memory_order.cc），
 //           真实进程崩溃 / 半写 / 满环 BACKOFF / notify 丢失（见 test_shm_fault.cc）。
@@ -894,6 +894,39 @@ TEST_F(ShmChannelTest, ReadViewRejectsCorruptFrameLen) {
         ch.destroy();
         shm_unlink(name.c_str());
     }
+}
+
+// 帧头被清成 0（跳过标记）：读端跳到 r + contig 会越过 write_idx，
+// 生产者没有后续 commit 时必须返回 false，而不是在环上空转
+TEST_F(ShmChannelTest, ZeroSkipHeaderPastWriteIdxReturnsFalse) {
+    const char *name = "/test_shm_zero_skip";
+    shm_unlink(name);
+
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 64, 64));
+    ASSERT_TRUE(ch.write_request("x", MsgType::REQ_RPC_PROTO));
+
+    // 第二个映射指向同一物理页，把偏移 0 的帧头清成 0（模拟残留零字节）
+    int fd = shm_open(name, O_RDWR, 0);
+    ASSERT_GE(fd, 0);
+    struct stat st {};
+    ASSERT_EQ(fstat(fd, &st), 0);
+    void *addr = mmap(nullptr, static_cast<size_t>(st.st_size),
+                      PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ASSERT_NE(addr, MAP_FAILED);
+    char *req_data = static_cast<char *>(addr) + lcz_rpc::SHM_CTRL_SIZE;
+    uint32_t zero = 0;
+    memcpy(req_data, &zero, 4);
+
+    std::string body; MsgType type;
+    EXPECT_FALSE(ch.read_request(body, type));
+    // 读端停在越过的位置：再次读同样立即返回，不空转
+    EXPECT_FALSE(ch.read_request(body, type));
+
+    munmap(addr, static_cast<size_t>(st.st_size));
+    close(fd);
+    ch.destroy();
+    shm_unlink(name);
 }
 
 // 9. 预留/提交：reserve 到 commit 之间不发布，commit 校验身份与长度

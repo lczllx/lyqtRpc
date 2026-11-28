@@ -365,6 +365,19 @@ namespace lcz_rpc
                 return false; // 空了，没有新数据
 
             uint64_t ds = ch.data_size;
+
+            // 1b. 防御：read_idx 越过 write_idx 时不能再按帧头前进。跳过标记写在
+            //     生产者当前位，读端跳到 r + contig 后会短暂领先于 write_idx，
+            //     等生产者 commit 追上；但如果帧头损坏（残留零字节被当成跳过帧），
+            //     write_idx 永远追不上，w != r 恒真、循环不再退出，表现为 hang。
+            //     差值按 uint64 回绕计算：正常回绕时 w - r 是真实剩余量，不受影响。
+            if (w - r > ds)
+            {
+                LCZ_DEBUG("read_frame_view: read_idx=%lu ahead of write_idx=%lu, "
+                          "treat as empty", r, w);
+                return false;
+            }
+
             uint64_t offset = r % ds;      // 环形偏移
             uint64_t contig = ds - offset; // 从当前位置到 buffer 末尾的连续字节数
 
