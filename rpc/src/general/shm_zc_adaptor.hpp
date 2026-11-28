@@ -25,6 +25,7 @@
 #include <string_view>
 #include <typeinfo>
 #include "./publicconfig.hpp"
+#include "./shm_channel.hpp"
 #include "./log_system/lcz_log.h"
 #include "flatbuffers/flatbuffers.h"
 #include <concepts>
@@ -68,6 +69,13 @@ namespace lcz_rpc
         size_t _capacity;
         size_t _offset = 0;
     };
+
+    // FlatBuffers 需要 buffer 起点按 schema 内最大标量对齐。RpcRequest /
+    // RpcResponse 的字段全是 uoffset / vtable 偏移 / 长度 / uint8 向量，最大
+    // 4 字节；builder 传入的 min_align=8 只是构建提示，实测输出长度常是
+    // 4 mod 8、起点因此落在 4 mod 8（仍是 4 对齐）。若 schema 以后加 64 位
+    // 字段，这里和直写路径都要按 8 重新处理。
+    static constexpr size_t flat_body_align = 4;
 
     // ---- FlatBuffers 线性 buffer 上界估算（计划 §4.5） ----
     // 只需保证 bound >= builder.GetSize()：估小了分配时抛 bad_alloc（安全回退到
@@ -131,6 +139,35 @@ namespace lcz_rpc
         return {body.data() + off, (body.size() - off) & ~size_t(7)};
     }
 
+    // 把堆上构建好的 FlatBuffers body 写进 ring，并保证 body 起点按
+    // flat_body_align 对齐。ring 只按写入量推进 write_idx：前一个帧长度不是
+    // 对齐倍数的帧（JSON/proto）会让下一帧 body 落在非对齐地址上，
+    // FlatBuffers 读标量就变成未对齐访问。这里多预留 16 字节，按 body() 的
+    // 实际地址算需要补的字节，经 commit_at 写成 PAD 帧。PAD 帧至少 8 字节
+    // （要放自己的帧头），所以实际补 9–11 字节；起点已经对齐时不补。
+    inline bool flat_write_body(ShmChannel &channel, bool is_request,
+                                std::string_view body, MsgType type, int wait_ms)
+    {
+        auto res = is_request
+                       ? channel.reserve_request(body.size() + 16, wait_ms)
+                       : channel.reserve_response(body.size() + 16, wait_ms);
+        if (!res)
+            return false;
+
+        std::span<char> dst = res->body();
+        size_t mis = static_cast<size_t>(reinterpret_cast<uintptr_t>(dst.data()) &
+                                         (flat_body_align - 1));
+        if (mis == 0)
+        {
+            if (!body.empty())
+                memcpy(dst.data(), body.data(), body.size());
+            return res->commit(body.size(), type);
+        }
+        size_t prefix = (flat_body_align - mis) + 8;
+        memcpy(dst.data() + prefix, body.data(), body.size());
+        return res->commit_at(prefix, body.size(), type);
+    }
+
     // 零拷贝读取辅助
     // 从 read_request_view/read_response_view 拿到的 body 构造，
     // 直接 cast 为 FlatBuffers 对象，无 deserialize 开销、也不拷贝 body
@@ -154,6 +191,16 @@ namespace lcz_rpc
         {
             if (!_data || _size == 0)
                 return nullptr;
+            // FlatBuffers 按 schema 里最大的标量对齐读（当前 RpcRequest /
+            // RpcResponse 只有 4 字节标量，见 flat_body_align）；写端保证 Flat 帧
+            // body 满足该对齐（flat_arena 直写 / flat_write_body 堆写）。未对齐的
+            // 帧按坏帧拒绝，避免在严格对齐平台上把未对齐访问变成 SIGBUS。
+            if (reinterpret_cast<uintptr_t>(_data) & (flat_body_align - 1))
+            {
+                LCZ_ERROR("ShmZcReader::as<%s> misaligned body %p",
+                          typeid(T).name(), static_cast<const void *>(_data));
+                return nullptr;
+            }
             auto *root = flatbuffers::GetRoot<T>(_data);
             flatbuffers::Verifier verifier(reinterpret_cast<const uint8_t *>(_data), _size);
             if (!root || !root->Verify(verifier))

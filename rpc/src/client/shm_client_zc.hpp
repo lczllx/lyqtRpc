@@ -122,7 +122,7 @@ namespace lcz_rpc
             // 4a 快路径：FlatBuffers 直接构建在 ring 预留区内，payload 0 拷贝。
             // builder 反向构建留下 prefix 空隙，由 commit_at 写成 PAD 帧。
             // 上界放不进 ring 时跳过；分配越界或 prefix 非法时 abort 预留，
-            // 下面回退到堆 builder + write_request，不发布半帧。
+            // 下面回退到堆 builder + flat_write_body，不发布半帧。
             const size_t bound = flat_request_bound(id.size(), method.size(), trace_id.size(),
                                                     span_id.size(), params.size());
             if (_direct_write && bound + 16 + 8 <= _channel.req_capacity())
@@ -182,7 +182,7 @@ namespace lcz_rpc
                 return false;
             }
 
-            bool ok = _channel.write_request(body, MsgType::REQ_RPC_FLAT, _write_wait_ms);
+            bool ok = flat_write_body(_channel, true, body, MsgType::REQ_RPC_FLAT, _write_wait_ms);
             if (!ok)
             {
                 if (_conn)

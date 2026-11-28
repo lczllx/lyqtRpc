@@ -42,7 +42,7 @@ namespace lcz_rpc
 
         // 4a 快路径：响应直接构建在响应 ring 的预留区内（0 拷贝），
         // 反向构建留下的 prefix 空隙由 commit_at 写成 PAD 帧。
-        // 分配越界/prefix 非法时 abort 预留，回退到堆 builder + write_response。
+        // 分配越界/prefix 非法时 abort 预留，回退到堆 builder + flat_write_body。
         const size_t bound = flat_response_bound(id.size(), result.size());
         if (direct_write && bound + 16 + 8 <= channel.resp_capacity())
         {
@@ -76,7 +76,7 @@ namespace lcz_rpc
         build_response(builder);
         std::string body(reinterpret_cast<const char *>(builder.GetBufferPointer()),
                          builder.GetSize());
-        return channel.write_response(body, MsgType::RSP_RPC_FLAT, wait_ms);
+        return flat_write_body(channel, false, body, MsgType::RSP_RPC_FLAT, wait_ms);
     }
 
     // FlatHandler 的响应写口：只保存 view，send() 时才构建并发布。

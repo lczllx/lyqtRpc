@@ -1,8 +1,10 @@
 // shm_zc_adaptor 单元测试：RingBufAllocator 顺序分配/越界抛异常、预留区直接构建
 // 越界 + FlatBuffers 上界 + ShmZcReader 零拷贝映射/strval
 #include <gtest/gtest.h>
+#include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 #include <sys/mman.h>
 #include "src/general/shm_channel.hpp"
 #include "src/general/shm_zc_adaptor.hpp"
@@ -216,4 +218,109 @@ TEST(ShmZcReaderTest, Strval)
     fbb.Finish(fbb.CreateString("hello"));
     const auto *s = flatbuffers::GetRoot<flatbuffers::String>(fbb.GetBufferPointer());
     EXPECT_EQ(ShmZcReader::strval(s), "hello");
+}
+
+// 堆上构建的 FlatBuffer → string（模拟堆回退路径的 body）
+static std::string heap_request_body(const char *id, const std::vector<uint8_t> &params)
+{
+    flatbuffers::FlatBufferBuilder fbb(256);
+    auto root = lcz_rpc::fb::CreateRpcRequestDirect(fbb, id, "echo", "", "", &params);
+    fbb.Finish(root);
+    return std::string(reinterpret_cast<const char *>(fbb.GetBufferPointer()), fbb.GetSize());
+}
+
+// 前一个帧长度不是 4 的倍数时 body 会错位；flat_write_body 必须用 PAD 帧
+// 把 Flat body 顶回 flat_body_align，读端才能安全映射
+TEST(FlatWriteBodyTest, AlignsBodyAfterOddLengthFrame)
+{
+    const std::string name = "/test_shm_zc_align";
+    shm_unlink(name.c_str());
+    lcz_rpc::ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 4096, 4096));
+
+    // "abc" → frame_len 11：write_idx = 11，紧跟的帧 body 落在偏移 19
+    ASSERT_TRUE(ch.write_request("abc", lcz_rpc::MsgType::REQ_RPC_PROTO));
+    std::string seen;
+    lcz_rpc::MsgType seen_type;
+    ASSERT_TRUE(ch.read_request(seen, seen_type));
+    EXPECT_EQ(seen, "abc");
+
+    const std::vector<uint8_t> params = {1, 2, 3, 4, 5};
+    const std::string body = heap_request_body("aligned-1", params);
+    ASSERT_TRUE(lcz_rpc::flat_write_body(ch, true, body,
+                                         lcz_rpc::MsgType::REQ_RPC_FLAT, 0));
+
+    auto lease = ch.try_read_request_view();
+    ASSERT_TRUE(lease.has_value());
+    EXPECT_EQ(lease->type(), lcz_rpc::MsgType::REQ_RPC_FLAT);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(lease->body().data()) &
+                  (lcz_rpc::flat_body_align - 1), 0u);
+
+    ShmZcReader reader(lease->body());
+    const auto *req = reader.as<lcz_rpc::fb::RpcRequest>();
+    ASSERT_NE(req, nullptr);
+    EXPECT_EQ(ShmZcReader::strval(req->id()), "aligned-1");
+    ASSERT_NE(req->params(), nullptr);
+    EXPECT_EQ(std::vector<uint8_t>(req->params()->begin(), req->params()->end()), params);
+    lease->release();
+
+    ch.destroy();
+    shm_unlink(name.c_str());
+}
+
+// 起点已对齐时不补 PAD：body 直接落在帧头之后
+TEST(FlatWriteBodyTest, NoPaddingWhenAlreadyAligned)
+{
+    const std::string name = "/test_shm_zc_align0";
+    shm_unlink(name.c_str());
+    lcz_rpc::ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 4096, 4096));
+
+    const std::string body = heap_request_body("aligned-0", {});
+    ASSERT_TRUE(lcz_rpc::flat_write_body(ch, true, body,
+                                         lcz_rpc::MsgType::REQ_RPC_FLAT, 0));
+
+    auto lease = ch.try_read_request_view();
+    ASSERT_TRUE(lease.has_value());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(lease->body().data()) &
+                  (lcz_rpc::flat_body_align - 1), 0u);
+    ShmZcReader reader(lease->body());
+    const auto *req = reader.as<lcz_rpc::fb::RpcRequest>();
+    ASSERT_NE(req, nullptr);
+    EXPECT_EQ(ShmZcReader::strval(req->id()), "aligned-0");
+    lease->release();
+
+    ch.destroy();
+    shm_unlink(name.c_str());
+}
+
+// 未对齐的 Flat body 按坏帧拒绝（写端保证 flat_body_align，这里绕过
+// flat_write_body 直接写，模拟旧写端/损坏帧）
+TEST(ShmZcReaderTest, MisalignedDataIsRejected)
+{
+    const std::string name = "/test_shm_zc_misaligned";
+    shm_unlink(name.c_str());
+    lcz_rpc::ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 4096, 4096));
+
+    ASSERT_TRUE(ch.write_request("abc", lcz_rpc::MsgType::REQ_RPC_PROTO));
+    std::string seen;
+    lcz_rpc::MsgType seen_type;
+    ASSERT_TRUE(ch.read_request(seen, seen_type));
+
+    const std::string body = heap_request_body("misaligned", {});
+    ASSERT_TRUE(ch.write_request(body, lcz_rpc::MsgType::REQ_RPC_FLAT, 0));
+
+    auto lease = ch.try_read_request_view();
+    ASSERT_TRUE(lease.has_value());
+    // 前提：这一帧的 body 确实错位（write_idx 11 + 帧头 8 = 偏移 19）
+    ASSERT_NE(reinterpret_cast<uintptr_t>(lease->body().data()) &
+                  (lcz_rpc::flat_body_align - 1), 0u);
+
+    ShmZcReader reader(lease->body());
+    EXPECT_EQ(reader.as<lcz_rpc::fb::RpcRequest>(), nullptr);
+    lease->release();
+
+    ch.destroy();
+    shm_unlink(name.c_str());
 }
