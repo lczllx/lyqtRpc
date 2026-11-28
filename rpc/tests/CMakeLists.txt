@@ -20,6 +20,9 @@
 #   test_shm_concurrency.cc     SHM 多线程发送契约：同一通道并发写 + 单 client 多线程 send
 #   test_shm_zc_adaptor.cc      zc 适配层：RingBufAllocator 分配/越界、FlatBuffers 上界、ShmZcReader
 #   test_shm_zc_direct.cc       zc 直接构建在 ring 内：请求/响应往返（含环尾 PAD）+ 堆回退
+#   test_shm_zero_copy_path.cc  零拷贝路径通道级验收：0 拷贝指针证明、坏 FlatBuffer、
+#                               大载荷、Flat/Proto 回绕、fork+exec 独立进程、服务端退出
+#   shm_zc_fork_exec_helper.cc  fork+exec 用例的辅助进程（独立地址空间）
 #   test_metrics.cc             Prometheus 指标内存模型（Counter/Gauge/Histogram/导出格式）
 #   test_metrics_server.cc      /metrics HTTP 端点起停 + process_* 采集
 #   test_memory_circuit_store.cc  熔断状态内存存储 save/load/remove
@@ -66,13 +69,23 @@ add_executable(lcz_rpc_unit_tests
   test_topic.cc
 )
 
-# shm_zc_adaptor / zc 直接写依赖本地安装的 FlatBuffers（含生成头
+# shm_zc_adaptor / zc 直接写 / 零拷贝路径验收依赖本地安装的 FlatBuffers（含生成头
 # rpc_message_generated.h），flatc 缺失（LCZ_HAVE_FLATBUFFERS=FALSE）时跳过。
 if(TARGET lcz_flatbuf)
   target_sources(lcz_rpc_unit_tests PRIVATE
     test_shm_zc_adaptor.cc
-    test_shm_zc_direct.cc)
+    test_shm_zc_direct.cc
+    test_shm_zero_copy_path.cc)
   target_link_libraries(lcz_rpc_unit_tests PRIVATE lcz_flatbuf)
+
+  # fork + exec 用例的辅助进程：exec 不继承父进程 mmap，helper 自己 open 段
+  add_executable(lcz_shm_zc_fork_exec_helper shm_zc_fork_exec_helper.cc)
+  target_link_libraries(lcz_shm_zc_fork_exec_helper PRIVATE lcz_rpc lcz_flatbuf)
+  set_target_properties(lcz_shm_zc_fork_exec_helper PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  add_dependencies(lcz_rpc_unit_tests lcz_shm_zc_fork_exec_helper)
+  target_compile_definitions(lcz_rpc_unit_tests PRIVATE
+      LCZ_ZC_FORK_EXEC_HELPER="$<TARGET_FILE:lcz_shm_zc_fork_exec_helper>")
 endif()
 
 target_include_directories(lcz_rpc_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
