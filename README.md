@@ -4,9 +4,9 @@
 
 [中文](README.zh-CN.md)
 
-> A lightweight C++20 RPC framework built on muduo + Protobuf. Dual TCP / shared-memory transport (zero-copy SHM for Protobuf and FlatBuffers), etcd registry, circuit breaker, token bucket, distributed tracing, Prometheus metrics, and an HTTP-to-RPC API gateway — all in one repo.
+> A lightweight C++20 RPC framework built on dlmuduo + Protobuf. Dual TCP / shared-memory transport (zero-copy SHM for Protobuf and FlatBuffers), etcd registry, circuit breaker, token bucket, distributed tracing, Prometheus metrics, and an HTTP-to-RPC API gateway — all in one repo.
 
-Author: lczllx · Language: C++20 · Network: muduo · Transport: TCP & SHM (SHM zero-copy, Protobuf & FlatBuffers) · Serialization: Protobuf, JSON, FlatBuffers · Build: CMake
+Author: lczllx · Language: C++20 · Network: dlmuduo · Transport: TCP & SHM (SHM zero-copy, Protobuf & FlatBuffers) · Serialization: Protobuf, JSON, FlatBuffers · Build: CMake
 
 ## Highlights
 
@@ -15,9 +15,9 @@ Author: lczllx · Language: C++20 · Network: muduo · Transport: TCP & SHM (SHM
 - **Call models**: synchronous, `std::future` async, and callback-based
 - **Pluggable serialization**: `ISerializer` abstraction, default Protobuf, JSON for debugging, FlatBuffers for zero-copy on the SHM path (direct ring build with a heap fallback when the encoded frame does not fit)
 - **Distributed tracing**: `trace_id` + `span_id` end-to-end propagation
-- **Multi-client concurrency**: SHM path with muduo `EventLoopThread` worker pool, per-client independent ring buffers; one client can be shared across threads — concurrent sends are serialized by the per-direction write lock
+- **Multi-client concurrency**: SHM path with dlmuduo `EventLoopThread` worker pool, per-client independent ring buffers; one client can be shared across threads — concurrent sends are serialized by the per-direction write lock
 - **Observability**: built-in Prometheus `/metrics` endpoint (text format 0.0.4), covering request count / latency histogram / concurrency / error count / connection count / circuit breaker state / token bucket / process-level metrics — mirrors brpc `/vars`
-- **API Gateway**: HTTP→RPC gateway on the same muduo foundation, with route matching, rate limiting, circuit breaker, Prometheus metrics, and distributed tracing — deployed as a separate process, zero changes to the RPC framework
+- **API Gateway**: HTTP→RPC gateway on the same dlmuduo foundation, with route matching, rate limiting, circuit breaker, Prometheus metrics, and distributed tracing — deployed as a separate process, zero changes to the RPC framework
 
 ## Performance: lyqtRpc vs brpc
 
@@ -119,7 +119,7 @@ Provider ──REGISTER/HEARTBEAT──> Registry(etcd) <──DISCOVER── Co
 - **Circuit breaker**: three-state (CLOSED→OPEN→HALF_OPEN), method×host granularity, state held in-process by `MemoryCircuitStore`
 - **Load balancing**: ROUND_ROBIN (default) / RANDOM / SOURCE_HASH / LOWEST_LOAD / CONSISTENT_HASH. CONSISTENT_HASH is opt-in and needs a caller-supplied key; only the benchmark routes through it — retries walk the ring to a different host, and no cache affinity is promised
 - **Rate limiter**: `TokenBucket` + `BACKOFF` automatic backoff and retry
-- **Thread pool**: muduo `EventLoopThread`, per-client ring buffer, SPSC across processes (local concurrent sends serialized by the write lock)
+- **Thread pool**: dlmuduo `EventLoopThread`, per-client ring buffer, SPSC across processes (local concurrent sends serialized by the write lock)
 
 > See [docs/en/architecture-en.md](docs/en/architecture-en.md) for detailed flowcharts.
 
@@ -135,7 +135,7 @@ lyqtRpc/
 │   ├── tests/                # 293 GTest cases
 │   ├── example/              # Examples + benchmarks
 │   ├── proto/                # Protobuf definitions
-│   └── muduo/                # Git submodule
+│   └── muduo/                # dlmuduo network lib (Git submodule)
 ├── gateway/
 │   ├── src/                  # HttpServer, HttpRouter, GatewayHandler, DiagnoseHandler
 │   └── example/              # gateway_server entry point

@@ -1,6 +1,0 @@
-# muduo f1fc77e 的 EventLoopThread::~EventLoopThread() 从任意线程调用
-# loop_->quit()，其 wakeup() 写 wakeupFd_ 与 loop 线程里 ~EventLoop() 的
-# close(wakeupFd_) 竞争（EventLoop.cc:99）。该竞态已在本地子模块分支
-# fix/eventloop-teardown-race（0fbdd6b）修复，但按约定暂不推子模块、
-# 不动 gitlink；子模块 bump（迁 dlmuduo）落地后删除这条抑制。
-race:muduo::net::EventLoop::~EventLoop

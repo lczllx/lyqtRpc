@@ -4,9 +4,9 @@
 
 [English](README.md)
 
-> 基于 muduo + Protobuf 的轻量级 C++20 RPC 框架。支持 TCP / 共享内存双传输模式（SHM 零拷贝覆盖 Protobuf 与 FlatBuffers），集成 etcd 注册中心、熔断器、令牌桶流控、分布式追踪、Prometheus 可观测性、HTTP→RPC API 网关。
+> 基于 dlmuduo + Protobuf 的轻量级 C++20 RPC 框架。支持 TCP / 共享内存双传输模式（SHM 零拷贝覆盖 Protobuf 与 FlatBuffers），集成 etcd 注册中心、熔断器、令牌桶流控、分布式追踪、Prometheus 可观测性、HTTP→RPC API 网关。
 
-作者：lczllx · 语言：C++20 · 网络：muduo · 传输：TCP & SHM（SHM 零拷贝，Protobuf & FlatBuffers） · 序列化：Protobuf, JSON, FlatBuffers · 构建：CMake
+作者：lczllx · 语言：C++20 · 网络：dlmuduo · 传输：TCP & SHM（SHM 零拷贝，Protobuf & FlatBuffers） · 序列化：Protobuf, JSON, FlatBuffers · 构建：CMake
 
 ## 功能亮点
 
@@ -15,9 +15,9 @@
 - **调用方式**：同步、`std::future` 异步、回调三种模式
 - **序列化可插拔**：`ISerializer` 抽象接口，默认 Protobuf，支持 JSON 调试、FlatBuffers 在 SHM 路径上双向零拷贝（ring 内直接构建，编码后放不下时回退堆构建）
 - **分布式追踪**：`trace_id` + `span_id` 全链路透传
-- **多客户端并发**：SHM 路径服务端 muduo `EventLoopThread` 线程池，per-client 独立 ring buffer；同一个 client 可被多线程共享，并发 send 由方向写锁串行化
+- **多客户端并发**：SHM 路径服务端 dlmuduo `EventLoopThread` 线程池，per-client 独立 ring buffer；同一个 client 可被多线程共享，并发 send 由方向写锁串行化
 - **可观测性**：内建 Prometheus `/metrics` 端点（文本协议 0.0.4），暴露请求量/延迟直方图/并发度/错误数/连接数/熔断状态/令牌桶余量/进程级指标，覆盖 brpc `/vars` 核心项
-- **API 网关**：基于同一套 muduo 基础设施的 HTTP→RPC 网关，支持路由匹配/限流/熔断/指标/全链路追踪，独立进程零侵入部署
+- **API 网关**：基于同一套 dlmuduo 基础设施的 HTTP→RPC 网关，支持路由匹配/限流/熔断/指标/全链路追踪，独立进程零侵入部署
 
 ## 性能：lyqtRpc vs brpc
 
@@ -119,7 +119,7 @@ Provider ──REGISTER/HEARTBEAT──> Registry(etcd) <──DISCOVER── Co
 - **熔断器**：三态（CLOSED→OPEN→HALF_OPEN），method×host 粒度，状态由进程内 `MemoryCircuitStore` 保存
 - **负载均衡**：ROUND_ROBIN（默认）/ RANDOM / SOURCE_HASH / LOWEST_LOAD / CONSISTENT_HASH。CONSISTENT_HASH 为可选策略，需要调用方传 key，仓库内只有基准程序走这条路径；故障重试沿环换下一台主机，不承诺缓存亲和
 - **流控**：`TokenBucket` + `BACKOFF` 自动退避重试
-- **线程池**：muduo `EventLoopThread`，per-client 独立 ring buffer，跨进程 SPSC（本进程内并发 send 由写锁串行化）
+- **线程池**：dlmuduo `EventLoopThread`，per-client 独立 ring buffer，跨进程 SPSC（本进程内并发 send 由写锁串行化）
 
 > 详细的流程图、注册发现、心跳摘除、超时控制见 [docs/cn/architecture.md](docs/cn/architecture.md)
 
@@ -135,7 +135,7 @@ lyqtRpc/
 │   ├── tests/                # 293 个 GTest 单测
 │   ├── example/              # 示例 + 压测
 │   ├── proto/                # protobuf 定义
-│   └── muduo/                # Git 子模块
+│   └── muduo/                # dlmuduo 网络库（Git 子模块）
 ├── gateway/
 │   ├── src/                  # HttpServer, HttpRouter, GatewayHandler, DiagnoseHandler
 │   └── example/              # gateway_server 启动入口

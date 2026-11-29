@@ -5,22 +5,20 @@
 #include <unordered_map>
 #include "log_system/lcz_log.h"
 
-// muduo 网络库头文件
-#include <muduo/net/TcpServer.h>//tcp服务器 
-#include <muduo/net/TcpClient.h>//tcp客户端
-#include <muduo/net/TcpConnection.h>//tcp连接
-#include <muduo/net/EventLoop.h>//事件循环
-#include <muduo/net/EventLoopThread.h>//事件循环线程
-#include <muduo/net/InetAddress.h>//网络地址
+// dlmuduo 网络库头文件（原 muduo，现已迁到自有库）
+#include "TcpServer.hpp"//tcp服务器
+#include "TcpClient.hpp"//tcp客户端
+#include "Connection.hpp"//tcp连接
+#include "EventLoop.hpp"//事件循环
+#include "LoopThread.hpp"//事件循环线程(EventLoopThread 别名)
+#include "InetAddress.hpp"//网络地址
 #include <arpa/inet.h> // inet_pton
-#include <muduo/net/Buffer.h>//缓冲区
-#include <muduo/net/Callbacks.h>//回调函数
-#include <muduo/base/CountDownLatch.h>//倒计时器
+#include "Buffer.hpp"//缓冲区
+#include "CallbackTypes.hpp"//回调函数
+#include "CountDownLatch.hpp"//倒计时器
 #include <thread>
 #include <chrono>
 #include "serializer.hpp"
-#include <muduo/net/EventLoopThread.h>
-#include <muduo/base/Timestamp.h>
 
 #include "abstract.hpp"
 #include "message.hpp"
@@ -28,24 +26,24 @@
 
 namespace lcz_rpc
 {
-    // Muduo 缓冲区适配器类：将 muduo::net::Buffer 封装成 BaseBuffer 接口
+    // 缓冲区适配器类：将 dlmuduo Buffer 封装成 BaseBuffer 接口
     class MuduoBuffer:public BaseBuffer
     {
         public:
         using ptr = std::shared_ptr<MuduoBuffer>;
-        MuduoBuffer(muduo::net::Buffer* buffer)
+        MuduoBuffer(Buffer* buffer)
         {
             _buffer = buffer;
         }
          // 获取可读数据大小
          virtual size_t readableSize() override
          {
-            return _buffer->readableBytes();
+            return _buffer->ReadableBytes();
          }
          // 查看int32数据（不移动读指针）
          virtual int32_t peekInt32() override
          {
-            //muduo库是网络库，从缓冲区中获取int32数据，会进行网络字节序到主机字节序的转换
+            //dlmuduo是网络库，从缓冲区中获取int32数据，会进行网络字节序到主机字节序的转换
             return _buffer->peekInt32();
          }
          // 跳过int32数据
@@ -64,8 +62,8 @@ namespace lcz_rpc
             return _buffer->retrieveAsString(len);
          }
         private:
-        muduo::net::Buffer* _buffer;
-       
+        Buffer* _buffer;
+
     };
     // Buffer 工厂类：创建 MuduoBuffer 实例
     class BufferFactory
@@ -139,12 +137,12 @@ namespace lcz_rpc
           {
             //len msgtype idlen id data
             std::string data=_serializer->encode(msg);//通过序列化器序列化数据
-            if(data.empty()){LCZ_ERROR("序列化数据失败");return "";}    
+            if(data.empty()){LCZ_ERROR("序列化数据失败");return "";}
             std::string id=msg->rid();
 
             //获取消息类型和ID长度和数据长度
-            int32_t msgtype = static_cast<int32_t>(msg->msgType());  
-            int32_t id_len = static_cast<int32_t>(id.size());        
+            int32_t msgtype = static_cast<int32_t>(msg->msgType());
+            int32_t id_len = static_cast<int32_t>(id.size());
             int32_t data_len = static_cast<int32_t>(data.size());
 
             //计算总长度
@@ -182,50 +180,50 @@ namespace lcz_rpc
         {
           return std::make_shared<LVProtocol>(std::forward<ARGS>(args)...);
         }
-       
+
       };
-      // Muduo 连接类：BaseConnection 的 muduo 实现，负责序列化和底层 send/shutdown
+      // 连接类：BaseConnection 的 dlmuduo 实现，负责序列化和底层 send/shutdown
       class MuduoConnection :public BaseConnection
       {
          public:
          using ptr = std::shared_ptr<MuduoConnection>;
-         MuduoConnection(const muduo::net::TcpConnectionPtr& connection,const BaseProtocol::ptr& protocol)
+         MuduoConnection(const PtrConnection& connection,const BaseProtocol::ptr& protocol)
          {
             _connection = connection;
             _protocol = protocol;
          }
-         // 将消息序列化后通过底层 TcpConnection 发送
+         // 将消息序列化后通过底层 Connection 发送
           virtual bool send(const BaseMessage::ptr &msg)override
           {
-            if (!_connection->connected()) return false;
+            if (!_connection->Connected()) return false;
             std::string data=_protocol->serialize(msg);
-            _connection->send(data);
+            _connection->Send(data.data(), data.size());
             return true;
           }
           // 关闭底层 TCP 连接
           virtual void shutdown()override
           {
-            _connection->shutdown();
+            _connection->Shutdown();
           }
           // 检查底层连接是否仍然有效
           virtual bool connected()override
           {
-            return _connection->connected();
+            return _connection->Connected();
           }
           // 检查底层连接是否仍然有效
           virtual std::string peerAddress()const override
           {
-            return _connection->peerAddress().toIpPort();  // muduo::InetAddress::toIpPort() → "10.0.0.1:8889"
+            return _connection->peerAddress().toIpPort();  // InetAddress::toIpPort() → "10.0.0.1:8889"
           }
           // 获取底层连接的 EventLoop，供 Requestor 等设置超时定时器
-          muduo::net::EventLoop* getLoop() const
+          EventLoop* getLoop() const
           {
-            return _connection->getLoop();
+            return _connection->GetLoop();
           }
          private:
-         muduo::net::TcpConnectionPtr _connection;
+         PtrConnection _connection;
          BaseProtocol::ptr _protocol;
-        
+
       };
       // 连接工厂类：创建 MuduoConnection 实例
       class ConnectionFactory
@@ -237,37 +235,35 @@ namespace lcz_rpc
             return std::make_shared<MuduoConnection>(std::forward<ARGS>(args)...);
          }
       };
-      // Muduo 服务器类：基于 muduo::net::TcpServer 的 BaseServer 实现
-      class MuduoServer :public BaseServer 
+      // 服务器类：基于 TcpServer 的 BaseServer 实现
+      class MuduoServer :public BaseServer
       {
          public:
              using ptr = std::shared_ptr<MuduoServer>;
             MuduoServer(const int port, int thread_cnt = 1)
-            :_server(&_baseloop,muduo::net::InetAddress("0.0.0.0",port),"MuduoServer",muduo::net::TcpServer::kReusePort/*启用端口重用*/)
+            :_server(port)
             ,_protocol(ProtocolFactory::create()){
-                if (thread_cnt > 1) _server.setThreadNum(thread_cnt);
+                if (thread_cnt > 1) _server.SetThreadCnt(thread_cnt);
             }
              // 启动服务器并进入事件循环（阻塞）
             virtual void start() override
             {
-               _server.setConnectionCallback(std::bind(&MuduoServer::onConnection,this,std::placeholders::_1));
-               _server.setMessageCallback(std::bind(&MuduoServer::onMessage,this,std::placeholders::_1,std::placeholders::_2,std::placeholders::_3));
-               _server.start();//开始监听
-               _baseloop.loop();//启动事件循环
+               _server.SetConnectedCallBack(std::bind(&MuduoServer::onConnected,this,std::placeholders::_1));
+               _server.SetClosedCallBack(std::bind(&MuduoServer::onClosed,this,std::placeholders::_1));
+               _server.SetMessageCallBack(std::bind(&MuduoServer::onMessage,this,std::placeholders::_1,std::placeholders::_2));
+               _server.Start();//开始监听并进入事件循环
             }
             // 注入序列化器到协议层
             void setSerializer(std::shared_ptr<ISerializer> s) override { _protocol->setSerializer(s); }
-            // 优雅退出：quit() 唤醒 loop() 使其返回，线程安全
+            // 优雅退出：Stop() 唤醒事件循环使其从 Start() 返回，线程安全
             virtual void stop() override
             {
-                _baseloop.quit();
+                _server.Stop();
             }
             private:
-            // 连接建立/断开时维护 _connections 映射并触发回调
-            void onConnection(const muduo::net::TcpConnectionPtr& conn)
+            // 连接建立时维护 _connections 映射并触发回调
+            void onConnected(const PtrConnection& conn)
             {
-              if(conn->connected())
-              {
                LCZ_DEBUG("新连接建立");
                auto muduo_conn=ConnectionFactory::create(conn,_protocol);
                {
@@ -275,12 +271,13 @@ namespace lcz_rpc
                   _connections[conn]=muduo_conn;
                }
                if(_cb_connection)_cb_connection(muduo_conn);
-              }
-              else
-              {
+            }
+            // 连接断开时从 _connections 移除并触发回调
+            void onClosed(const PtrConnection& conn)
+            {
                  LCZ_DEBUG("连接断开");
                  BaseConnection::ptr muduo_conn;
-                 {                
+                 {
                      std::unique_lock<std::mutex> lock(_mutex);
                      auto it=_connections.find(conn);
                      if(it==_connections.end())
@@ -290,13 +287,12 @@ namespace lcz_rpc
                      muduo_conn=it->second;
                      _connections.erase(it);
                      if(_cb_close)_cb_close(muduo_conn);
-                  }                
-              }
+                  }
             }
            // 从 Buffer 解析完整消息并调用 _cb_message 派发
-           void onMessage(const muduo::net::TcpConnectionPtr& conn,muduo::net::Buffer* buf,muduo::Timestamp receiveTime)
+           void onMessage(const PtrConnection& conn,Buffer* buf)
            {
-              auto base_buf=BufferFactory::create(buf);            
+              auto base_buf=BufferFactory::create(buf);
               while(true)
               {
                  if(_protocol->canProcessed(base_buf)==false)
@@ -304,17 +300,17 @@ namespace lcz_rpc
                     LCZ_DEBUG("数据不完整，继续等待");
                     if(base_buf->readableSize()>_maxdatalen)
                     {
-                     conn->shutdown();
+                     conn->Shutdown();
                        LCZ_ERROR("数据长度超过最大值");
                        return;
                     }
                     break;
                  }
-                 
+
                  BaseMessage::ptr msg;
                bool ret = _protocol->onMessage(base_buf, msg);
                if (ret == false) {
-               conn->shutdown();
+               conn->Shutdown();
                LCZ_ERROR("缓冲区中数据错误！");
                return ;
                }
@@ -324,7 +320,7 @@ namespace lcz_rpc
                std::unique_lock<std::mutex> lock(_mutex);
                auto it = _connections.find(conn);
                if (it == _connections.end()) {
-               conn->shutdown();
+               conn->Shutdown();
                return;
                }
                base_conn = it->second;
@@ -335,10 +331,9 @@ namespace lcz_rpc
            }
          private:
             const size_t _maxdatalen=1024*1024*10;   // 10MB，单消息最大长度，防止恶意或异常大包撑爆内存
-            muduo::net::EventLoop _baseloop;
-            muduo::net::TcpServer _server;
+            TcpServer _server;
             BaseProtocol::ptr _protocol;
-            std::unordered_map<muduo::net::TcpConnectionPtr/**<-- 网络连接指针 */,BaseConnection::ptr/**<-- 抽象连接指针 */> _connections;
+            std::unordered_map<PtrConnection/**<-- 网络连接指针 */,BaseConnection::ptr/**<-- 抽象连接指针 */> _connections;
             std::mutex _mutex;
       };
       // 服务器工厂类：创建 MuduoServer 实例
@@ -351,37 +346,37 @@ namespace lcz_rpc
             return std::make_shared<MuduoServer>(std::forward<ARGS>(args)...);
          }
       };
-      // Muduo 客户端类：基于 muduo::net::TcpClient 的 BaseClient 实现，支持同步 connect/shutdown
-      class MuduoClient :public BaseClient 
+      // 客户端类：基于 TcpClient 的 BaseClient 实现，支持同步 connect/shutdown
+      class MuduoClient :public BaseClient
       {
          public:
             using ptr = std::shared_ptr<MuduoClient>;
-           
+
             MuduoClient(const std::string& sip,const int sport)
             :_protocol(ProtocolFactory::create())
             ,_baceloop(_loopthread.startLoop())
-            ,_downlatch(new muduo::CountDownLatch(1))
+            ,_downlatch(new CountDownLatch(1))
             ,_client(_baceloop,resolveHost(sip,sport),"MuduoClient"){}
           private:
             // InetAddress(sip,sport) 不支持 DNS，手工解析 hostname
-            static muduo::net::InetAddress resolveHost(const std::string& host, uint16_t port) {
+            static InetAddress resolveHost(const std::string& host, uint16_t port) {
                 struct in_addr v4; struct in6_addr v6;
                 if (::inet_pton(AF_INET, host.c_str(), &v4) == 1 ||
                     ::inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
-                    return muduo::net::InetAddress(host, port);  // 已是 IP
+                    return InetAddress(host, port);  // 已是 IP
                 }
-                muduo::net::InetAddress resolved;
-                if (muduo::net::InetAddress::resolve(host, &resolved))
-                    return muduo::net::InetAddress(resolved.toIp(), port);  // DNS 解析
-                return muduo::net::InetAddress(port);  // 回退
+                InetAddress resolved;
+                if (InetAddress::resolve(host, &resolved))
+                    return InetAddress(resolved.toIp(), port);  // DNS 解析
+                return InetAddress(port);  // 回退
             }
           public:
             // 注入序列化器到协议层
             virtual void setSerializer(std::shared_ptr<ISerializer> s) override { _protocol->setSerializer(s); }
             // 连接建立/断开时更新 _connection
-            void onConnection(const muduo::net::TcpConnectionPtr& conn)
+            void onConnection(const PtrConnection& conn)
             {
-              if(conn->connected())
+              if(conn->Connected())
               {
                  LCZ_DEBUG("连接建立");
                  _connection = ConnectionFactory::create(conn, _protocol);
@@ -389,13 +384,13 @@ namespace lcz_rpc
               }
               else{
                 LCZ_DEBUG("连接断开");_connection.reset();
-              } 
+              }
            }
            // 从 Buffer 解析消息并调用 _cb_message 派发
-           void onMessage(const muduo::net::TcpConnectionPtr& conn,muduo::net::Buffer* buf,muduo::Timestamp receiveTime)
+           void onMessage(const PtrConnection& conn,Buffer* buf)
            {
              auto bace_buf=BufferFactory::create(buf);
-            
+
              while(true)
              {
                 if(_protocol->canProcessed(bace_buf)==false)
@@ -407,20 +402,20 @@ namespace lcz_rpc
                       return;
                    }
                    break;
-                }           
+                }
                 BaseMessage::ptr msg;
                 bool ret=_protocol->onMessage(bace_buf,msg);
-                if(!ret){conn->shutdown();LCZ_ERROR("处理消息失败");return;}
+                if(!ret){conn->Shutdown();LCZ_ERROR("处理消息失败");return;}
                 if(_cb_message) _cb_message(_connection,msg);
              }
            }
            // 连接服务器并阻塞等待连接建立（支持断线重连）
            virtual void connect() override
            {
-             _client.setConnectionCallback(std::bind(&MuduoClient::onConnection,this,std::placeholders::_1));
-             _client.setMessageCallback(std::bind(&MuduoClient::onMessage,this,std::placeholders::_1,std::placeholders::_2,std::placeholders::_3));
+             _client.SetConnectionCallback(std::bind(&MuduoClient::onConnection,this,std::placeholders::_1));
+             _client.SetMessageCallback(std::bind(&MuduoClient::onMessage,this,std::placeholders::_1,std::placeholders::_2));
               // 每次 connect 重建 latch，支持重复调用（断线重连等场景）
-              _downlatch.reset(new muduo::CountDownLatch(1));
+              _downlatch.reset(new CountDownLatch(1));
               _client.connect();
                _downlatch->wait();
                LCZ_DEBUG("连接服务器成功！");
@@ -438,7 +433,7 @@ namespace lcz_rpc
                if (!_connection->connected()) {LCZ_ERROR("底层连接已断开");return false;}
                _connection->send(msg);
                return true;
-           
+
            }
              // 获取封装后的连接对象
              virtual BaseConnection::ptr connection()  override
@@ -454,10 +449,10 @@ namespace lcz_rpc
         private:
            const size_t _maxdatalen=1024*1024*10;   // 10MB，单消息最大长度，防止恶意或异常大包撑爆内存
            BaseProtocol::ptr _protocol;
-           muduo::net::EventLoopThread _loopthread;
-           muduo::net::EventLoop* _baceloop;
-           std::unique_ptr<muduo::CountDownLatch> _downlatch;
-           muduo::net::TcpClient _client;
+           EventLoopThread _loopthread;
+           EventLoop* _baceloop;
+           std::unique_ptr<CountDownLatch> _downlatch;
+           TcpClient _client;
            BaseConnection::ptr _connection;
       };
       // 客户端工厂类：创建 MuduoClient 实例

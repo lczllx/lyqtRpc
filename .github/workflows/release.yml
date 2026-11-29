@@ -47,7 +47,7 @@ jobs:
             libgtest-dev \
             zip
 
-      - name: Verify repo layout and muduo submodule
+      - name: Verify repo layout and dlmuduo submodule
         run: |
           test -f rpc/CMakeLists.txt
           test -f rpc/muduo/CMakeLists.txt

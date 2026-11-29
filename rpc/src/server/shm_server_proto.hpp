@@ -1,17 +1,17 @@
 #pragma once
-// shm_server_proto.hpp — SHM + Protobuf 零拷贝 Server（muduo EventLoopThreadPool）
+// shm_server_proto.hpp — SHM + Protobuf 零拷贝 Server（dlmuduo EventLoopThread 线程池）
 // 写端: reserve → SerializeToArray 直接进 ring buffer（零拷贝）
 // 读端: read_request_view → ParseFromArray 直接从 ring 解析（不拷贝 body）
-// 线程池: muduo::net::EventLoopThreadPool + Channel 包装 req_fd
+// 线程池: EventLoopThread + Channel 包装 req_fd
 
 #include "general/abstract.hpp"
 #include "general/shm_channel.hpp"
 #include "general/shm_connection.hpp"
 #include "general/message.hpp"
 #include "general/log_system/lcz_log.h"
-#include "muduo/net/EventLoop.h"
-#include "muduo/net/EventLoopThread.h"
-#include "muduo/net/Channel.h"
+#include "EventLoop.hpp"
+#include "LoopThread.hpp"
+#include "Channel.hpp"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
@@ -62,11 +62,11 @@ namespace lcz_rpc
                 return;
             }
 
-            // muduo EventLoop 线程池（每个 worker 一个 EventLoopThread）
+            // dlmuduo EventLoop 线程池（每个 worker 一个 EventLoopThread）
             for (int i = 0; i < _worker_count; ++i)
             {
-                auto t = std::make_unique<muduo::net::EventLoopThread>();
-                muduo::net::EventLoop *loop = t->startLoop();
+                auto t = std::make_unique<EventLoopThread>();
+                EventLoop *loop = t->startLoop();
                 _workers.push_back({std::move(t), loop});
             }
 
@@ -147,23 +147,23 @@ namespace lcz_rpc
                 if (_cb_connection)
                     _cb_connection(conn);
 
-                // muduo Channel 包装 req_fd，注册到 worker EventLoop
+                // dlmuduo Channel 包装 req_fd，注册到 worker EventLoop
                 int wid = round_robin++ % _worker_count;
                 auto *workerLoop = _workers[wid].loop;
                 entry->worker_id = wid;
-                auto ch = std::make_unique<muduo::net::Channel>(workerLoop, req_fd);
-                ch->setReadCallback([this, entry, req_fd](muduo::Timestamp)
+                auto ch = std::make_unique<Channel>(workerLoop, req_fd);
+                ch->SetReadCallback([this, entry, req_fd]()
                                     {
                 uint64_t val; (void)::read(req_fd, &val, sizeof(val));
                 drain_requests(entry); });
                 auto *ch_raw = ch.get();
-                workerLoop->runInLoop([ch_raw]()
-                                      { ch_raw->enableReading(); });
+                workerLoop->RunInLoop([ch_raw]()
+                                      { ch_raw->EnableRead(); });
 
                 {
                     std::lock_guard<std::mutex> lk(_mtx);
                     _clients.push_back(entry);
-                    _channels.push_back(std::move(ch));
+                    _channels.push_back({workerLoop, std::move(ch)});
                 }
                 LCZ_INFO("[ShmServerProto] client %d -> worker %d, shm=%s",
                          next_id - 1, wid, shm_name.c_str());
@@ -186,16 +186,16 @@ namespace lcz_rpc
             {
                 if (!w.thread)
                     continue;
-                muduo::net::EventLoop *loop = w.loop;
-                loop->runInLoop([this, loop]()
+                EventLoop *loop = w.loop;
+                loop->RunInLoop([this, loop]()
                                 {
                     std::lock_guard<std::mutex> lk(_mtx);
                     for (auto it = _channels.begin(); it != _channels.end();)
                     {
-                        if ((*it)->ownerLoop() == loop)
+                        if (it->loop == loop)
                         {
-                            (*it)->disableAll();
-                            (*it)->remove();
+                            it->ch->DisableAll();
+                            it->ch->Remove();
                             it = _channels.erase(it);
                         }
                         else
@@ -259,13 +259,19 @@ namespace lcz_rpc
 
         struct Worker
         {
-            std::unique_ptr<muduo::net::EventLoopThread> thread;
-            muduo::net::EventLoop *loop;
+            std::unique_ptr<EventLoopThread> thread;
+            EventLoop *loop;
         };
         std::vector<Worker> _workers;
         std::mutex _mtx;
         std::vector<std::shared_ptr<ClientEntry>> _clients;
-        std::vector<std::unique_ptr<muduo::net::Channel>> _channels;
+        // dlmuduo 的 Channel 不提供 ownerLoop()，这里显式记下所属 loop，供 stop() 按 loop 摘除
+        struct ChannelEntry
+        {
+            EventLoop *loop;
+            std::unique_ptr<Channel> ch;
+        };
+        std::vector<ChannelEntry> _channels;
     };
 
 } // namespace lcz_rpc

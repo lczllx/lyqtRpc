@@ -2,7 +2,7 @@
 # gateway/CMakeLists.txt — API Gateway 构建（作为 rpc 的子目录被引入）
 # =============================================================================
 # 由 rpc/CMakeLists.txt 中的 option(LCZ_RPC_BUILD_GATEWAY) 控制开关。
-# 链接 lcz_rpc INTERFACE 库 → 自动获得 muduo + protobuf + jsoncpp + curl。
+# 链接 lcz_rpc INTERFACE 库 → 自动获得 dlmuduo + protobuf + jsoncpp + curl。
 # =============================================================================
 
 add_executable(gateway_server example/gateway_server.cc)
