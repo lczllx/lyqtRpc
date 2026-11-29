@@ -4,6 +4,8 @@
 //      不丢帧、不撕裂、同一写者的帧保持发送顺序。
 //   2. 一个 ShmClientProto 被 N 个线程并发 send，服务端 echo，
 //      客户端按 rid 收齐 N*M 条响应且 body 回显正确。
+//   3. 一个 ShmClientZc 被 N 个线程并发 send_flat（FlatBuffers 直写 ring），
+//      服务端 flat echo，按 id 收齐响应且 params 逐字节回显。
 // 说明：写方向靠通道内的方向写锁串行化，跨进程仍是 SPSC；读方向仍是单消费者。
 // 多线程用例应同时在 TSan 构建下跑（build-tsan），跨进程内存序见 test_shm_memory_order.cc。
 
@@ -12,8 +14,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -23,7 +27,9 @@
 #include "src/general/shm_channel.hpp"
 #include "src/general/message.hpp"
 #include "src/client/shm_client_proto.hpp"
+#include "src/client/shm_client_zc.hpp"
 #include "src/server/shm_server_proto.hpp"
+#include "src/server/shm_server_zc.hpp"
 
 using lcz_rpc::MsgType;
 using lcz_rpc::ShmChannel;
@@ -237,6 +243,119 @@ TEST(ShmConcurrencyTest, OneClientMultiThreadSendReceivesAllResponses)
     EXPECT_EQ(send_failures.load(), 0);
     EXPECT_EQ(bad_echo.load(), 0) << "response echoed a body that is not ours";
     EXPECT_EQ(static_cast<int>(received.size()), kTotal) << "responses missing";
+
+    client.shutdown();
+    server.stop();
+    server_thread.join();
+    unlink(path.c_str());
+}
+
+// 3. 一个 ShmClientZc 多线程 send_flat：请求侧 FlatBuffers 直接写 ring，
+//    服务端 flat handler 原样回显 params，客户端按 id 收齐所有响应
+TEST(ShmConcurrencyTest, FlatSharedClientMultiThreadSendReceivesAllResponses)
+{
+    const std::string path = notify_path("flat");
+    const std::string shm_prefix = "lcz_conc_flat_shm_" + std::to_string(getpid());
+    unlink(path.c_str());
+
+    lcz_rpc::ShmServerZc server(path, shm_prefix, 256 * 1024, 256 * 1024, 16, 1);
+    server.setFlatHandler([](const lcz_rpc::fb::RpcRequest &req,
+                             lcz_rpc::FlatResponseWriter &resp)
+                          {
+        if (req.params())
+            resp.set_result(std::span<const uint8_t>(req.params()->data(),
+                                                     req.params()->size()));
+        resp.send(); });
+
+    std::thread server_thread([&]
+                              { server.start(); });
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::map<std::string, std::string> received; // id → params
+    std::atomic<int> bad_echo{0};
+
+    lcz_rpc::ShmClientZc client(path);
+    client.setFlatResponseHandler([&](const lcz_rpc::fb::RpcResponse &resp)
+                                  {
+        const std::string id = lcz_rpc::ShmZcReader::strval(resp.id());
+        std::string params;
+        if (resp.result())
+            params.assign(resp.result()->begin(), resp.result()->end());
+        int tid = -1, seq = -1;
+        if (resp.rcode() != static_cast<int>(lcz_rpc::RespCode::SUCCESS) ||
+            !parse_body(params, tid, seq) ||
+            id != "t" + std::to_string(tid) + "-" + std::to_string(seq))
+        {
+            bad_echo.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            received.emplace(id, std::move(params));
+        }
+        cv.notify_all(); });
+
+    // 服务端线程从启动到 listen 就绪有调度延迟；connect 失败时没有留下状态，
+    // 可以安全重试（同 test_shm_zc_direct.cc 的 connect_with_retry）。
+    bool connected = false;
+    const auto connect_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!connected && std::chrono::steady_clock::now() < connect_deadline)
+    {
+        client.connect();
+        connected = client.connected();
+        if (!connected)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(connected);
+
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 100;
+    constexpr int kTotal = kThreads * kPerThread;
+
+    std::atomic<int> send_failures{0};
+    std::vector<std::thread> senders;
+    senders.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t)
+    {
+        senders.emplace_back([&, t]
+                             {
+            for (int seq = 0; seq < kPerThread; ++seq)
+            {
+                const std::string body = make_body(t, seq);
+                const std::span<const uint8_t> params(
+                    reinterpret_cast<const uint8_t *>(body.data()), body.size());
+                if (!client.send_flat("t" + std::to_string(t) + "-" + std::to_string(seq),
+                                      "echo", "", "", params))
+                    send_failures.fetch_add(1, std::memory_order_relaxed);
+            } });
+    }
+
+    for (auto &s : senders)
+        s.join();
+
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        EXPECT_TRUE(cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(30),
+                                  [&]
+                                  { return static_cast<int>(received.size()) >= kTotal; }));
+    }
+
+    int mismatched = 0;
+    for (int t = 0; t < kThreads; ++t)
+        for (int seq = 0; seq < kPerThread; ++seq)
+        {
+            const std::string id = "t" + std::to_string(t) + "-" + std::to_string(seq);
+            auto it = received.find(id);
+            if (it == received.end() || it->second != make_body(t, seq))
+                ++mismatched;
+        }
+
+    EXPECT_EQ(send_failures.load(), 0);
+    EXPECT_EQ(bad_echo.load(), 0) << "flat response id/body mismatch";
+    EXPECT_EQ(mismatched, 0) << "flat response params missing or torn";
+    EXPECT_EQ(static_cast<int>(received.size()), kTotal) << "flat responses missing";
 
     client.shutdown();
     server.stop();
