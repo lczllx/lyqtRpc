@@ -6,6 +6,10 @@
 //      客户端按 rid 收齐 N*M 条响应且 body 回显正确。
 //   3. 一个 ShmClientZc 被 N 个线程并发 send_flat（FlatBuffers 直写 ring），
 //      服务端 flat echo，按 id 收齐响应且 params 逐字节回显。
+//   4. 同上但请求环只有 8KB：帧频繁跨环尾回绕、直写 prefix 转 PAD 帧，
+//      环满时写路径在预算内等待消费者，仍不丢帧、不错配响应。
+//   5. 响应方向的写契约与请求方向对称：N 个线程并发 write_response 到同一个
+//      响应环，单消费者校验不丢帧、不撕裂、同一写者保序。
 // 说明：写方向靠通道内的方向写锁串行化，跨进程仍是 SPSC；读方向仍是单消费者。
 // 多线程用例应同时在 TSan 构建下跑（build-tsan），跨进程内存序见 test_shm_memory_order.cc。
 
@@ -58,6 +62,16 @@ namespace
         tid = std::atoi(body.substr(0, p1).c_str());
         seq = std::atoi(body.substr(p1 + 1, p2 - p1 - 1).c_str());
         return body == make_body(tid, seq);
+    }
+
+    // 回绕用例的混合载荷：小帧制造高频回绕，1KB 帧让环尾空隙频繁整段跳过
+    std::string make_sized_body(int tid, int seq)
+    {
+        std::string body = make_body(tid, seq);
+        if (seq % 2 == 1)
+            body.append(1024 - body.size(),
+                        static_cast<char>((tid * 131 + seq) & 0xFF));
+        return body;
     }
 
     std::string notify_path(const char *tag)
@@ -150,6 +164,91 @@ TEST(ShmConcurrencyTest, ConcurrentWritersDoNotTearOrLoseFrames)
     EXPECT_EQ(duplicate, 0) << "same (tid, seq) observed twice";
     EXPECT_EQ(out_of_order, 0) << "frames of one writer arrived out of order";
     EXPECT_EQ(static_cast<int>(seen.size()), kTotal) << "frames missing";
+
+    ch.destroy();
+    shm_unlink(name.c_str());
+}
+
+// 5. 响应方向的多生产者：N 个线程并发 write_response（服务端多线程写同一个
+//    响应环），单消费者校验不丢帧、不撕裂、同一写者保序。
+//    响应写默认 wait=0（避免慢客户端拖住 worker），本用例显式给有界等待预算，
+//    否则环满会变成静默丢弃，把写路径问题伪装成"没收到"。
+TEST(ShmConcurrencyTest, ConcurrentResponseWritersDoNotTearOrLoseFrames)
+{
+    const std::string name = shm_name("resp_channel");
+    shm_unlink(name.c_str());
+
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 16 * 1024, 16 * 1024));
+
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 200;
+    constexpr int kTotal = kThreads * kPerThread;
+
+    // 与请求方向同款：小环制造环满等待和环尾跳过，共用一个截止时间
+    // 防止写路径被破坏后测试挂到小时级。
+    const auto producer_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::atomic<int> write_failures{0};
+    std::vector<std::thread> producers;
+    producers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t)
+    {
+        producers.emplace_back([&ch, &write_failures, producer_deadline, t]
+                               {
+            for (int seq = 0; seq < kPerThread; ++seq)
+            {
+                if (std::chrono::steady_clock::now() >= producer_deadline)
+                {
+                    write_failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                if (!ch.write_response(make_body(t, seq), MsgType::RSP_RPC_FLAT, 500))
+                    write_failures.fetch_add(1, std::memory_order_relaxed);
+            } });
+    }
+
+    int corrupt = 0;
+    int duplicate = 0;
+    int out_of_order = 0;
+    std::set<std::pair<int, int>> seen;
+    std::vector<int> last_seq(kThreads, -1);
+
+    std::thread consumer([&]
+                         {
+        std::string body;
+        MsgType type;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (static_cast<int>(seen.size()) < kTotal &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            if (!ch.read_response(body, type))
+            {
+                std::this_thread::yield();
+                continue;
+            }
+            int tid = -1, seq = -1;
+            if (type != MsgType::RSP_RPC_FLAT || !parse_body(body, tid, seq) ||
+                tid < 0 || tid >= kThreads || seq < 0 || seq >= kPerThread)
+            {
+                ++corrupt;
+                continue;
+            }
+            if (seq <= last_seq[tid])
+                ++out_of_order;
+            last_seq[tid] = seq;
+            if (!seen.emplace(tid, seq).second)
+                ++duplicate;
+        } });
+
+    for (auto &p : producers)
+        p.join();
+    consumer.join();
+
+    EXPECT_EQ(write_failures.load(), 0) << "write_response failed before the producer deadline";
+    EXPECT_EQ(corrupt, 0) << "torn or malformed response frames";
+    EXPECT_EQ(duplicate, 0) << "same (tid, seq) observed twice";
+    EXPECT_EQ(out_of_order, 0) << "response frames of one writer arrived out of order";
+    EXPECT_EQ(static_cast<int>(seen.size()), kTotal) << "response frames missing";
 
     ch.destroy();
     shm_unlink(name.c_str());
@@ -355,6 +454,128 @@ TEST(ShmConcurrencyTest, FlatSharedClientMultiThreadSendReceivesAllResponses)
     EXPECT_EQ(send_failures.load(), 0);
     EXPECT_EQ(bad_echo.load(), 0) << "flat response id/body mismatch";
     EXPECT_EQ(mismatched, 0) << "flat response params missing or torn";
+    EXPECT_EQ(static_cast<int>(received.size()), kTotal) << "flat responses missing";
+
+    client.shutdown();
+    server.stop();
+    server_thread.join();
+    unlink(path.c_str());
+}
+
+// 4. 请求环只有 8KB 时的 send_flat 并发：1KB 帧装满环后频繁跨环尾回绕，
+//    直写 builder 的 prefix 空隙写成 PAD 帧，环满时写路径要有界等待消费者。
+//    响应环单独给 256KB：服务端写响应 wait=0，响应环不能成为本用例的丢包源。
+TEST(ShmConcurrencyTest, FlatSharedClientSmallRingWrapsUnderConcurrency)
+{
+    const std::string path = notify_path("flat_wrap");
+    const std::string shm_prefix = "lcz_conc_flat_wrap_shm_" + std::to_string(getpid());
+    unlink(path.c_str());
+
+    constexpr size_t kReqRing = 8 * 1024;
+    constexpr size_t kRespRing = 256 * 1024;
+    lcz_rpc::ShmServerZc server(path, shm_prefix, kReqRing, kRespRing, 16, 1);
+    server.setFlatHandler([](const lcz_rpc::fb::RpcRequest &req,
+                             lcz_rpc::FlatResponseWriter &resp)
+                          {
+        if (req.params())
+            resp.set_result(std::span<const uint8_t>(req.params()->data(),
+                                                     req.params()->size()));
+        resp.send(); });
+
+    std::thread server_thread([&]
+                              { server.start(); });
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::map<std::string, std::string> received; // id → params
+    std::atomic<int> bad_echo{0};
+
+    lcz_rpc::ShmClientZc client(path);
+    client.setFlatResponseHandler([&](const lcz_rpc::fb::RpcResponse &resp)
+                                  {
+        const std::string id = lcz_rpc::ShmZcReader::strval(resp.id());
+        std::string params;
+        if (resp.result())
+            params.assign(resp.result()->begin(), resp.result()->end());
+        if (resp.rcode() != static_cast<int>(lcz_rpc::RespCode::SUCCESS))
+        {
+            bad_echo.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            received.emplace(id, std::move(params));
+        }
+        cv.notify_all(); });
+
+    bool connected = false;
+    const auto connect_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!connected && std::chrono::steady_clock::now() < connect_deadline)
+    {
+        client.connect();
+        connected = client.connected();
+        if (!connected)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(connected);
+
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 50;
+    constexpr int kTotal = kThreads * kPerThread;
+
+    std::atomic<int> send_failures{0};
+    // 8KB 环在 8 个写者下会频繁触发 100ms 写入预算，慢机器（如 TSan 构建）
+    // 上单次发送可能超时；send_flat 失败时帧未发布，重试安全。
+    const auto send_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    std::vector<std::thread> senders;
+    senders.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t)
+    {
+        senders.emplace_back([&, t]
+                             {
+            for (int seq = 0; seq < kPerThread; ++seq)
+            {
+                const std::string body = make_sized_body(t, seq);
+                const std::span<const uint8_t> params(
+                    reinterpret_cast<const uint8_t *>(body.data()), body.size());
+                const std::string id = "t" + std::to_string(t) + "-" + std::to_string(seq);
+                while (!client.send_flat(id, "echo", "", "", params))
+                {
+                    if (std::chrono::steady_clock::now() >= send_deadline)
+                    {
+                        send_failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                }
+            } });
+    }
+
+    for (auto &s : senders)
+        s.join();
+
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        EXPECT_TRUE(cv.wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(60),
+                                  [&]
+                                  { return static_cast<int>(received.size()) >= kTotal; }));
+    }
+
+    int mismatched = 0;
+    for (int t = 0; t < kThreads; ++t)
+        for (int seq = 0; seq < kPerThread; ++seq)
+        {
+            const std::string id = "t" + std::to_string(t) + "-" + std::to_string(seq);
+            auto it = received.find(id);
+            if (it == received.end() || it->second != make_sized_body(t, seq))
+                ++mismatched;
+        }
+
+    EXPECT_EQ(send_failures.load(), 0);
+    EXPECT_EQ(bad_echo.load(), 0) << "flat response rcode failure";
+    EXPECT_EQ(mismatched, 0) << "wrapped-ring response params missing or torn";
     EXPECT_EQ(static_cast<int>(received.size()), kTotal) << "flat responses missing";
 
     client.shutdown();
