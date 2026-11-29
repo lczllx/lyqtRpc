@@ -199,6 +199,14 @@ body 在 ring 中零拷贝：写端 Protobuf `SerializeToArray` 与 FlatBuffers 
 
 FlatBuffers 直写在编码结果放得进 ring 剩余连续空间时走快速路径：预留区内先挑出 8 字节对齐的 arena 交给 builder，反向构建留下的前缀空隙写成 PAD 帧。放不下（或设了 `LCZ_SHM_DISABLE_DIRECT_WRITE=1`）时回退到 heap builder + 一次 body 拷贝，堆写路径同样用 PAD 帧把 body 起点对齐。JSON 路径两端都拷贝。帧跨 ring 尾部时，Protobuf 写端会先写 skip 帧再回绕，这一步回退为一次 string 拷贝。
 
+### 调用 API 与视图生命周期
+
+- `send(msg)`：通用入口。请求侧把 `RpcRequest` 的 params 序列化成 JSON 写进 ring；响应侧一律构造 `RpcResponse` 消息对象——收到 Flat 帧时先经 `fb::RpcResponse → JSON → RpcResponse` 桥接，字段拷进对象。这条路径只保证传输层不拷 body，不保证端到端零拷贝。
+- `send_flat(id, method, trace_id, span_id, params)`：opt-in 快路径。`params` 是调用方自己编码好的 FlatBuffers 字节，原样写进 ring，不做 JSON 序列化；配合 `setFlatResponseHandler()`（须在 `connect()` 前设置），`RSP_RPC_FLAT` 直接映射成 `const fb::RpcResponse &` 交给回调，不构造 `RpcResponse`，也不反序列化 JSON。
+- 服务端同理：`setFlatHandler()`（须在 `start()` 前设置）把 `REQ_RPC_FLAT` 的请求视图直接交给业务，handler 必须同步消费并在返回前调用 `resp.send()`，否则服务端回 `INTERNAL_ERROR`；未设置时服务端仍把请求视图拆成 `RpcRequest`，并把 params 当 JSON 反序列化。
+- 视图只在回调期间有效：`fb::RpcResponse` / `fb::RpcRequest` 以及 `ShmZcReader::strview()` 返回的 `string_view` 都指向 ring 内的帧，由 `FrameLease` pin 住；回调返回即解 pin，ring 空间随之可被复用。要跨回调保留必须拷成 `std::string` 或自己的对象，不要保存指针，也不要另起线程异步消费。
+- 四条路径的实测数据、机器/编译器与复现命令见 [docs/benchmark/shm-matrix-2026-11.md](../benchmark/shm-matrix-2026-11.md)。
+
 ### Ring Buffer 无锁 SPSC 实现
 
 使用 `std::atomic` 的 release/acquire 语义保证线程安全，无需 CAS：
@@ -221,7 +229,7 @@ uint64_t w = ch.write_idx.load(std::memory_order_acquire);
 
 ### 序列化
 
-`ISerializer` 抽象接口支持插拔。默认 `ProtobufSerializer` 调用 `msg->serialize()`/`msg->unserialize()`。JSON 路径用于调试。FlatBuffers 路径在 SHM 上双向零拷贝：写端在 ring 内直接构建，读端用 `ShmZcReader` 就地映射；编码结果放不下时回退到 heap builder 与一次 body 拷贝。
+`ISerializer` 抽象接口支持插拔。默认 `ProtobufSerializer` 调用 `msg->serialize()`/`msg->unserialize()`。JSON 路径用于调试。FlatBuffers 路径在 SHM 快速路径上不拷 body：写端在 ring 内直接构建，读端用 `ShmZcReader` 就地映射；编码结果放不下时回退到 heap builder 与一次 body 拷贝。读端真正零拷贝还需要 `send_flat()` + `setFlatResponseHandler()`，否则客户端仍把 Flat 响应桥接成 `RpcResponse`（见「调用 API 与视图生命周期」）。
 
 ### 负载均衡
 

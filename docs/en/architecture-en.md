@@ -157,6 +157,14 @@ Zero body copies inside the ring: both Protobuf `SerializeToArray` and the FlatB
 
 The FlatBuffers direct path is used when the encoded frame fits the remaining contiguous ring space: an 8-byte-aligned arena inside the reservation is handed to the builder, and the prefix gap left by its backward build is emitted as a PAD frame. When it does not fit (or `LCZ_SHM_DISABLE_DIRECT_WRITE=1` is set), it falls back to a heap builder plus one body copy; the heap path also uses a PAD frame to align the body start. JSON frames copy on both ends. When a Protobuf frame does not fit the contiguous ring tail, the writer emits a skip frame and wraps, falling back to one string copy.
 
+### Call APIs and View Lifetime
+
+- `send(msg)` is the general entry point. On the request side the `RpcRequest` params are serialized to JSON and written into the ring; on the response side an `RpcResponse` object is always constructed — a Flat frame is first bridged through `fb::RpcResponse → JSON → RpcResponse`, with every field copied into the object. This path keeps the body copy out of the transport, but it is not end-to-end zero-copy.
+- `send_flat(id, method, trace_id, span_id, params)` is the opt-in fast path. `params` is caller-encoded FlatBuffers bytes written into the ring as-is, with no JSON serialization; together with `setFlatResponseHandler()` (must be set before `connect()`), an `RSP_RPC_FLAT` response is mapped directly to a `const fb::RpcResponse &` and handed to the callback, without building an `RpcResponse` or parsing JSON.
+- The server mirrors this: `setFlatHandler()` (must be set before `start()`) hands the `REQ_RPC_FLAT` request view to the handler, which must consume it synchronously and call `resp.send()` before returning; otherwise the server replies with `INTERNAL_ERROR`. Without a handler, the server still builds an `RpcRequest` from the view and deserializes the params as JSON.
+- Views are valid only during the callback: `fb::RpcResponse` / `fb::RpcRequest` and the `string_view`s returned by `ShmZcReader::strview()` point into the ring frame pinned by `FrameLease`. When the callback returns the lease is released and the ring space can be reused. Anything kept across callbacks must be copied into a `std::string` or your own object — do not store pointers, and do not hand the view to another thread.
+- Measured results for the four paths, the machine/toolchain, and the exact repro commands are in [docs/benchmark/shm-matrix-2026-11.md](../benchmark/shm-matrix-2026-11.md).
+
 ### Lock-Free SPSC Ring Buffer
 
 Thread safety via `std::atomic` release/acquire semantics, no CAS needed:
@@ -179,7 +187,7 @@ When one client is shared by several threads in the same process, `send` / `send
 
 ### Serialization
 
-The `ISerializer` interface supports pluggable backends. Default `ProtobufSerializer` delegates to `msg->serialize()`/`msg->unserialize()`. JSON is used for debugging. FlatBuffers is zero-copy in both directions on SHM: the writer builds directly inside the ring and the reader maps it in place with `ShmZcReader`; when the encoded frame does not fit, it falls back to a heap builder plus one body copy.
+The `ISerializer` interface supports pluggable backends. Default `ProtobufSerializer` delegates to `msg->serialize()`/`msg->unserialize()`. JSON is used for debugging. FlatBuffers has no body copy on the SHM fast path: the writer builds directly inside the ring and the reader maps it in place with `ShmZcReader`; when the encoded frame does not fit, it falls back to a heap builder plus one body copy. True zero-copy on the reader also requires `send_flat()` + `setFlatResponseHandler()`; otherwise the client still bridges a Flat response into an `RpcResponse` (see Call APIs and View Lifetime).
 
 ### Load Balancing
 

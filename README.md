@@ -4,16 +4,17 @@
 
 [中文](README.zh-CN.md)
 
-> A lightweight C++20 RPC framework built on dlmuduo + Protobuf. Dual TCP / shared-memory transport (zero-copy SHM for Protobuf and FlatBuffers), etcd registry, circuit breaker, token bucket, distributed tracing, Prometheus metrics, and an HTTP-to-RPC API gateway — all in one repo.
+> A lightweight C++20 RPC framework built on dlmuduo + Protobuf. Dual TCP / shared-memory transport (body-level zero-copy fast paths for Protobuf and FlatBuffers on SHM), etcd registry, circuit breaker, token bucket, distributed tracing, Prometheus metrics, and an HTTP-to-RPC API gateway — all in one repo.
 
-Author: lczllx · Language: C++20 · Network: dlmuduo · Transport: TCP & SHM (SHM zero-copy, Protobuf & FlatBuffers) · Serialization: Protobuf, JSON, FlatBuffers · Build: CMake
+Author: lczllx · Language: C++20 · Network: dlmuduo · Transport: TCP & SHM (body-level zero-copy fast paths, Protobuf & FlatBuffers) · Serialization: Protobuf, JSON, FlatBuffers · Build: CMake
 
 ## Highlights
 
-- **Dual transport**: TCP (LV variable-length framing) and SHM zero-copy (per-client ring buffer; Protobuf `SerializeToArray` and FlatBuffers builders write directly into the ring, and readers map it in place)
+- **Dual transport**: TCP (LV variable-length framing) and SHM (per-client ring buffer; Protobuf `SerializeToArray` and FlatBuffers builders write directly into the ring, and readers parse/map the body in place — the body is not copied inside the transport, but message objects are still materialized)
 - **Service governance**: etcd registry, heartbeat keep-alive, CAS leader election, load reporting, three-state circuit breaker, token bucket rate limiting
 - **Call models**: synchronous, `std::future` async, and callback-based
-- **Pluggable serialization**: `ISerializer` abstraction, default Protobuf, JSON for debugging, FlatBuffers for zero-copy on the SHM path (direct ring build with a heap fallback when the encoded frame does not fit)
+- **Pluggable serialization**: `ISerializer` abstraction, default Protobuf, JSON for debugging, FlatBuffers for the SHM fast path (direct ring build with a heap fallback when the encoded frame does not fit)
+- **SHM API levels**: `send()` is the typed API — a Flat response is still bridged into an `RpcResponse` object; `send_flat()` + `setFlatResponseHandler()` is the opt-in fast path that hands the in-place `fb::RpcResponse` to the callback, and that view is valid only for the duration of the callback
 - **Distributed tracing**: `trace_id` + `span_id` end-to-end propagation
 - **Multi-client concurrency**: SHM path with dlmuduo `EventLoopThread` worker pool, per-client independent ring buffers; one client can be shared across threads — concurrent sends are serialized by the per-direction write lock
 - **Observability**: built-in Prometheus `/metrics` endpoint (text format 0.0.4), covering request count / latency histogram / concurrency / error count / connection count / circuit breaker state / token bucket / process-level metrics — mirrors brpc `/vars`
@@ -45,6 +46,8 @@ Method: the brpc column takes the median of its per-second samples (`-connection
 | P99 | — | 217μs | **52μs** |
 
 SHM throughput is 2.0× brpc's TCP path at 16B single-thread, 3.0× at 64KB, and 2.7× at 4 threads. The TCP path reaches ≈72% of brpc at 16B single-thread and ≈52% at 64KB, stemming from bthread coroutines, IOBuf zero-copy chains, and baidu_std multiplexing in brpc.
+
+The P2 matrix — flat direct vs flat heap fallback vs proto vs JSON, four payloads, 1/4/8 threads, 3 reps, ring-size scan, shared-client reference, plus per-request CPU and allocation counters — is in [docs/benchmark/shm-matrix-2026-11.md](docs/benchmark/shm-matrix-2026-11.md), together with the machine/toolchain, compile flags, and exact repro commands.
 
 ## Quick Start
 
@@ -114,7 +117,7 @@ Provider ──REGISTER/HEARTBEAT──> Registry(etcd) <──DISCOVER── Co
 ```
 
 - **LV framing**: `| 4B total_len | 4B msg_type | 4B id_len | id | body |`
-- **SHM zero-copy**: Protobuf `SerializeToArray` / FlatBuffers direct build both write into the ring → `eventfd` → in-place read, no body copy on either side (one copy only when a frame straddles the ring tail or the direct build does not fit), bypassing TCP
+- **SHM transport**: Protobuf `SerializeToArray` / FlatBuffers direct build both write into the ring → `eventfd` → in-place read, so the body is not copied inside the transport (one copy only when a frame straddles the ring tail or the direct build does not fit), bypassing TCP; message objects are still materialized on the far side, so this is not end-to-end zero-copy
 - **Registry backend**: `LCZ_ETCD` env var switches between Memory / Etcd; defaults to in-memory
 - **Circuit breaker**: three-state (CLOSED→OPEN→HALF_OPEN), method×host granularity, state held in-process by `MemoryCircuitStore`
 - **Load balancing**: ROUND_ROBIN (default) / RANDOM / SOURCE_HASH / LOWEST_LOAD / CONSISTENT_HASH. CONSISTENT_HASH is opt-in and needs a caller-supplied key; only the benchmark routes through it — retries walk the ring to a different host, and no cache affinity is promised
@@ -196,7 +199,7 @@ First build downloads and compiles all deps (protobuf / curl / jsoncpp / flatbuf
 
 - TCP path reuses long-lived connections per host (connection pool), but each host still has a single connection — `send()` serializes behind a lock when threads share a host; protocol multiplexing (stream_id) still pending
 - etcd heartbeat re-registers on every keepalive failure (lease TTL too short), write amplification under load
-- SHM zero-copy covers both directions for Protobuf and FlatBuffers on the fast path: FlatBuffers builds directly into the ring when the encoded frame fits the remaining contiguous space, otherwise it falls back to a heap builder plus one body copy (`LCZ_SHM_DISABLE_DIRECT_WRITE=1` forces the fallback); JSON SHM frames copy on both ends; a Protobuf write falls back to one string copy when the frame does not fit the contiguous ring tail
+- SHM zero-copy covers both directions for Protobuf and FlatBuffers on the fast path: FlatBuffers builds directly into the ring when the encoded frame fits the remaining contiguous space, otherwise it falls back to a heap builder plus one body copy (`LCZ_SHM_DISABLE_DIRECT_WRITE=1` forces the fallback); JSON SHM frames copy on both ends; a Protobuf write falls back to one string copy when the frame does not fit the contiguous ring tail. On the client a Flat response skips the `RpcResponse`/JSON bridge only when `setFlatResponseHandler()` is set, and the handler view is valid only during the callback (copy anything retained)
 - No auth / encryption; no streaming RPC; Topic has no persistence
 - Unit tests cover core modules, circuit breaker, registry, load balancing, retry/backoff, topic, and the SHM adaptor; the full TCP network layer is still untested
 

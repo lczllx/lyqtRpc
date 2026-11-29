@@ -4,16 +4,17 @@
 
 [English](README.md)
 
-> 基于 dlmuduo + Protobuf 的轻量级 C++20 RPC 框架。支持 TCP / 共享内存双传输模式（SHM 零拷贝覆盖 Protobuf 与 FlatBuffers），集成 etcd 注册中心、熔断器、令牌桶流控、分布式追踪、Prometheus 可观测性、HTTP→RPC API 网关。
+> 基于 dlmuduo + Protobuf 的轻量级 C++20 RPC 框架。支持 TCP / 共享内存双传输模式（SHM 上 Protobuf 与 FlatBuffers 的 body 级零拷贝快速路径），集成 etcd 注册中心、熔断器、令牌桶流控、分布式追踪、Prometheus 可观测性、HTTP→RPC API 网关。
 
-作者：lczllx · 语言：C++20 · 网络：dlmuduo · 传输：TCP & SHM（SHM 零拷贝，Protobuf & FlatBuffers） · 序列化：Protobuf, JSON, FlatBuffers · 构建：CMake
+作者：lczllx · 语言：C++20 · 网络：dlmuduo · 传输：TCP & SHM（body 级零拷贝快速路径，Protobuf & FlatBuffers） · 序列化：Protobuf, JSON, FlatBuffers · 构建：CMake
 
 ## 功能亮点
 
-- **双传输模式**：TCP（LV 变长协议）和 SHM 零拷贝（per-client ring buffer + Protobuf `SerializeToArray` 直写；FlatBuffers 也在 ring 内直接构建，读端就地映射）
+- **双传输模式**：TCP（LV 变长协议）和 SHM（per-client ring buffer + Protobuf `SerializeToArray` 直写；FlatBuffers 也在 ring 内直接构建，读端就地解析/映射——传输层不拷 body，但对端仍会把字段物化成消息对象）
 - **服务治理**：etcd 注册中心、心跳保活、CAS 选主、负载上报、三态熔断器、令牌桶流控
 - **调用方式**：同步、`std::future` 异步、回调三种模式
-- **序列化可插拔**：`ISerializer` 抽象接口，默认 Protobuf，支持 JSON 调试、FlatBuffers 在 SHM 路径上双向零拷贝（ring 内直接构建，编码后放不下时回退堆构建）
+- **序列化可插拔**：`ISerializer` 抽象接口，默认 Protobuf，支持 JSON 调试、FlatBuffers 在 SHM 快速路径上直写 ring（编码后放不下时回退堆构建）
+- **SHM 两级 API**：`send()` 是通用入口——Flat 响应仍会桥接成 `RpcResponse` 对象；`send_flat()` + `setFlatResponseHandler()` 是 opt-in 快路径，把就地映射的 `fb::RpcResponse` 直接交给回调，该视图只在回调期间有效
 - **分布式追踪**：`trace_id` + `span_id` 全链路透传
 - **多客户端并发**：SHM 路径服务端 dlmuduo `EventLoopThread` 线程池，per-client 独立 ring buffer；同一个 client 可被多线程共享，并发 send 由方向写锁串行化
 - **可观测性**：内建 Prometheus `/metrics` 端点（文本协议 0.0.4），暴露请求量/延迟直方图/并发度/错误数/连接数/熔断状态/令牌桶余量/进程级指标，覆盖 brpc `/vars` 核心项
@@ -45,6 +46,8 @@
 | P99 | — | 217μs | **52μs** |
 
 SHM 路径吞吐是 brpc TCP 的 2.0 倍（16B 单线程）、3.0 倍（64KB 单线程）、2.7 倍（4 线程）。TCP 路径单线程 16B QPS 约为 brpc 的 72%，64KB 降至 52%，根因是 bthread 协程、IOBuf 零拷贝链、baidu_std 多路复用等架构差异。
+
+P2 矩阵（Flat 直写 / Flat 堆回退 / Proto / JSON 四条路径 × 四档载荷 × 1/4/8 线程，3 次重复，另含环尺寸扫描、共享 client 参照、逐请求 CPU 与分配计数）见 [docs/benchmark/shm-matrix-2026-11.md](docs/benchmark/shm-matrix-2026-11.md)，机器与工具链、编译参数、复现命令都在该报告中。
 
 ## 快速开始
 
@@ -114,7 +117,7 @@ Provider ──REGISTER/HEARTBEAT──> Registry(etcd) <──DISCOVER── Co
 ```
 
 - **LV 协议帧**：`| 4B total_len | 4B msg_type | 4B id_len | id | body |`
-- **SHM 零拷贝**：Protobuf `SerializeToArray` / FlatBuffers 直接构建都写进 ring → `eventfd` → 就地读，两端都不拷贝 body（仅当帧跨 ring 尾部或直接构建放不下时回退一次拷贝），绕过 TCP 协议栈
+- **SHM 传输**：Protobuf `SerializeToArray` / FlatBuffers 直接构建都写进 ring → `eventfd` → 就地读，传输层两端都不拷贝 body（仅当帧跨 ring 尾部或直接构建放不下时回退一次拷贝），绕过 TCP 协议栈；对端仍会把字段物化成消息对象，所以不是端到端零拷贝
 - **注册存储**：`LCZ_ETCD` 环境变量切换 Memory/Etcd 后端，默认单机内存模式
 - **熔断器**：三态（CLOSED→OPEN→HALF_OPEN），method×host 粒度，状态由进程内 `MemoryCircuitStore` 保存
 - **负载均衡**：ROUND_ROBIN（默认）/ RANDOM / SOURCE_HASH / LOWEST_LOAD / CONSISTENT_HASH。CONSISTENT_HASH 为可选策略，需要调用方传 key，仓库内只有基准程序走这条路径；故障重试沿环换下一台主机，不承诺缓存亲和
@@ -196,7 +199,7 @@ cmake --build build-vcpkg -j$(nproc)
 
 - TCP 路径已按 host 复用长连接（连接池），但同一 host 仍是单连接，多线程打同一 host 时 `send()` 持锁排队；协议多路复用（stream_id）待做
 - etcd 心跳每次 keepalive 失败后重新注册（Lease TTL 偏短），高频场景有写放大
-- SHM 零拷贝的快速路径双向覆盖 Protobuf 与 FlatBuffers：FlatBuffers 在编码结果放得进 ring 剩余连续空间时直接构建，否则回退到堆构建 + 一次 body 拷贝（`LCZ_SHM_DISABLE_DIRECT_WRITE=1` 强制回退）；JSON 帧两端都拷贝；Protobuf 帧跨 ring 尾部时写端回退一次 string 拷贝
+- SHM 零拷贝的快速路径双向覆盖 Protobuf 与 FlatBuffers：FlatBuffers 在编码结果放得进 ring 剩余连续空间时直接构建，否则回退到堆构建 + 一次 body 拷贝（`LCZ_SHM_DISABLE_DIRECT_WRITE=1` 强制回退）；JSON 帧两端都拷贝；Protobuf 帧跨 ring 尾部时写端回退一次 string 拷贝。客户端只有设置 `setFlatResponseHandler()` 后 Flat 响应才跳过 `RpcResponse`/JSON 桥接，且回调拿到的视图只在回调期间有效（要保留必须拷贝）
 - 无鉴权/加密、无流式 RPC、Topic 无持久化
 - 单测已覆盖核心模块、熔断器、注册中心、负载均衡、重试/退避、Topic 与 SHM 适配层；完整 TCP 网络层尚无单测
 
