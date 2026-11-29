@@ -117,10 +117,10 @@ jobs:
         run: |
           set -o pipefail
           rm -f /dev/shm/lcz_shm_proto* lcz_shm_proto_notify 2>/dev/null || true
-          # 确认 /dev/shm 可用
+          # /dev/shm 缺失说明 runner 环境不满足前提，不能降级成 warning 跳过
           if [ ! -d /dev/shm ]; then
-            echo "::warning ::CI 环境缺少 /dev/shm，跳过 SHM 测试"
-            exit 0
+            echo "::error ::CI 环境缺少 /dev/shm，SHM smoke 无法运行"
+            exit 1
           fi
           ./bin/shm_proto_server > /tmp/shm_smoke_server.log 2>&1 &
           SERVER_PID=$!
