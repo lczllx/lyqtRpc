@@ -153,9 +153,9 @@ Client Process                         Server Process
 └─────────────────────┘                  └─────────────────────┘
 ```
 
-Zero body copies inside the ring: the writer serializes in place, the reader parses in place (field values are materialized into the message object), and there are 0 data syscalls (eventfd notification only).
+Zero body copies inside the ring: both Protobuf `SerializeToArray` and the FlatBuffers builder write in place (`RingBufAllocator` + `commit_at`), the reader maps/parses in place (field values are materialized into the message object), and there are 0 data syscalls (eventfd notification only).
 
-This holds for Protobuf only. The FlatBuffers writer still builds on the heap and copies the serialized body into the ring (its reader maps the ring in place); JSON frames copy on both ends. When a Protobuf frame does not fit the contiguous ring tail, the writer emits a skip frame and wraps, falling back to one string copy.
+The FlatBuffers direct path is used when the encoded frame fits the remaining contiguous ring space: an 8-byte-aligned arena inside the reservation is handed to the builder, and the prefix gap left by its backward build is emitted as a PAD frame. When it does not fit (or `LCZ_SHM_DISABLE_DIRECT_WRITE=1` is set), it falls back to a heap builder plus one body copy; the heap path also uses a PAD frame to align the body start. JSON frames copy on both ends. When a Protobuf frame does not fit the contiguous ring tail, the writer emits a skip frame and wraps, falling back to one string copy.
 
 ### Lock-Free SPSC Ring Buffer
 
@@ -171,13 +171,15 @@ uint64_t w = ch.write_idx.load(std::memory_order_acquire);
 
 `write_idx` and `read_idx` are each written by a single thread (SPSC). uint64 wraparound is automatically correct.
 
+When one client is shared by several threads in the same process, `send` / `send_flat` take the per-direction write lock (`_write_req_mtx` / `_write_resp_mtx`, held from `reserve_*` to `commit`), so the ring still has a single publisher. The cross-process read side remains single-consumer; views are pinned by `FrameLease` and released after the callback returns.
+
 ---
 
 ## Feature Modules
 
 ### Serialization
 
-The `ISerializer` interface supports pluggable backends. Default `ProtobufSerializer` delegates to `msg->serialize()`/`msg->unserialize()`. JSON is used for debugging. FlatBuffers provides zero-copy reads via `GetRoot<T>()` over the ring; its write side still goes through a heap builder and one body copy.
+The `ISerializer` interface supports pluggable backends. Default `ProtobufSerializer` delegates to `msg->serialize()`/`msg->unserialize()`. JSON is used for debugging. FlatBuffers is zero-copy in both directions on SHM: the writer builds directly inside the ring and the reader maps it in place with `ShmZcReader`; when the encoded frame does not fit, it falls back to a heap builder plus one body copy.
 
 ### Load Balancing
 

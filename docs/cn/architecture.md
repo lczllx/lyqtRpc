@@ -195,9 +195,9 @@ Client 进程                           Server 进程
 └─────────────────────┘                  └─────────────────────┘
 ```
 
-body 在 ring 中零拷贝：写端 `SerializeToArray` 直写，读端 `ParseFromArray` 就地解析（字段按需拷入消息对象），系统调用 0 次（仅 eventfd 通知）。
+body 在 ring 中零拷贝：写端 Protobuf `SerializeToArray` 与 FlatBuffers builder 都直接在 ring 内构建（`RingBufAllocator` + `commit_at`），读端就地解析/映射（字段按需拷入消息对象），系统调用 0 次（仅 eventfd 通知）。
 
-该结论只覆盖 Protobuf。FlatBuffers 写端仍在 heap 上构建，再经 `std::string` 拷入 ring（读端 `ShmZcReader` 就地映射）；JSON 路径两端都拷贝。帧跨 ring 尾部时，Protobuf 写端会先写 skip 帧再回绕，这一步回退为一次 string 拷贝。
+FlatBuffers 直写在编码结果放得进 ring 剩余连续空间时走快速路径：预留区内先挑出 8 字节对齐的 arena 交给 builder，反向构建留下的前缀空隙写成 PAD 帧。放不下（或设了 `LCZ_SHM_DISABLE_DIRECT_WRITE=1`）时回退到 heap builder + 一次 body 拷贝，堆写路径同样用 PAD 帧把 body 起点对齐。JSON 路径两端都拷贝。帧跨 ring 尾部时，Protobuf 写端会先写 skip 帧再回绕，这一步回退为一次 string 拷贝。
 
 ### Ring Buffer 无锁 SPSC 实现
 
@@ -213,13 +213,15 @@ uint64_t w = ch.write_idx.load(std::memory_order_acquire);
 
 `write_idx` 和 `read_idx` 分别只有一个线程写入（SPSC），uint64 回绕自动正确。
 
+同一个 client 被本进程多线程共享时，`send` / `send_flat` 先取方向写锁（`_write_req_mtx` / `_write_resp_mtx`，从 `reserve_*` 持到 `commit`），所以 ring 的发布者仍只有一个；跨进程的读方向仍是单消费者，视图由 `FrameLease` pin 住，回调返回后释放。
+
 ---
 
 ## 功能模块
 
 ### 序列化
 
-`ISerializer` 抽象接口支持插拔。默认 `ProtobufSerializer` 调用 `msg->serialize()`/`msg->unserialize()`。JSON 路径用于调试。FlatBuffers 路径实现读端零拷贝（`ShmZcReader` 就地映射），写端仍经 heap builder 与一次 body 拷贝。
+`ISerializer` 抽象接口支持插拔。默认 `ProtobufSerializer` 调用 `msg->serialize()`/`msg->unserialize()`。JSON 路径用于调试。FlatBuffers 路径在 SHM 上双向零拷贝：写端在 ring 内直接构建，读端用 `ShmZcReader` 就地映射；编码结果放不下时回退到 heap builder 与一次 body 拷贝。
 
 ### 负载均衡
 
