@@ -344,11 +344,14 @@ jobs:
         working-directory: rpc/build-tsan
         run: cmake --build . -j$(nproc)
 
+      # .github/tsan.supp 只抑制子模块 f1fc77e 里已知的 EventLoop 析构竞态
+      # （本地分支 fix/eventloop-teardown-race 已修，待迁 dlmuduo 一并交付）；
+      # 项目代码自身的竞争仍会让 job 失败。
       - name: Run unit tests under TSan
         working-directory: rpc/build-tsan
         env:
           LCZ_ETCD: http://localhost:2379
-          TSAN_OPTIONS: halt_on_error=1
+          TSAN_OPTIONS: halt_on_error=1:suppressions=${{ github.workspace }}/.github/tsan.supp
         run: ./bin/lcz_rpc_unit_tests
 
   # Fuzz 防线：libFuzzer 短跑 LV 协议解析，抓畸形输入导致的 crash/越界/UB 回归。
