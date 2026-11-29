@@ -288,6 +288,69 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: ./bin/lcz_rpc_unit_tests
 
+  # TSan 防线：抓跨线程数据竞争（同一 SHM ring 的多写者、一个 client 被多线程
+  # 共享、事件循环退出与跨线程 quit 等）。与 sanitize 各用独立 build 目录：
+  # LCZ_RPC_TSAN 与 LCZ_RPC_SANITIZE 互斥。用例里的条件变量等待统一用
+  # system_clock，避免旧版 TSan 不拦截 pthread_cond_clockwait 造成的误报。
+  tsan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    services:
+      etcd:
+        image: bitnamilegacy/etcd:3.5
+        env:
+          ALLOW_NONE_AUTHENTICATION: "yes"
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://0.0.0.0:2379
+        ports:
+          - 2379:2379
+        options: --health-cmd="etcdctl endpoint health" --health-interval=5s --health-timeout=3s --health-retries=5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            pkg-config \
+            g++ \
+            make \
+            libboost-dev \
+            libjsoncpp-dev \
+            libcurl4-openssl-dev \
+            protobuf-compiler \
+            libprotobuf-dev \
+            libflatbuffers-dev \
+            flatbuffers-compiler \
+            libgtest-dev
+
+      # 内核 ASLR 熵较高时 TSan 会报 "unexpected memory mapping"，
+      # 降到 28 位是通用规避；没有该 sysctl 键的平台不需要这一步。
+      - name: Relax ASLR entropy for TSan
+        run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Configure CMake (TSan)
+        working-directory: rpc
+        run: cmake --preset system -B build-tsan -DLCZ_RPC_TSAN=ON -DLCZ_RPC_SANITIZE=OFF -DLCZ_RPC_BUILD_TESTS=ON -DLCZ_RPC_BUILD_EXAMPLES=OFF -DLCZ_RPC_BUILD_GATEWAY=OFF
+
+      - name: Build tests with ThreadSanitizer
+        working-directory: rpc/build-tsan
+        run: cmake --build . -j$(nproc)
+
+      - name: Run unit tests under TSan
+        working-directory: rpc/build-tsan
+        env:
+          LCZ_ETCD: http://localhost:2379
+          TSAN_OPTIONS: halt_on_error=1
+        run: ./bin/lcz_rpc_unit_tests
+
   # Fuzz 防线：libFuzzer 短跑 LV 协议解析，抓畸形输入导致的 crash/越界/UB 回归。
   # libFuzzer 需 Clang（-fsanitize=fuzzer），用 fuzz preset；短跑 2 分钟，
   # 若命中 crash libFuzzer 以非零退出，job 即失败。与 sanitize 并行。
