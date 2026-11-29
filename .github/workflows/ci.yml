@@ -111,34 +111,57 @@ jobs:
         working-directory: rpc/build
         run: bash ../example/benchmark/run_consistent_hash_bench.sh --check
 
-      # SHM 零拷贝路径 smoke test
+      # SHM 零拷贝路径 smoke test：客户端或超时失败必须让 job 失败
       - name: SHM zero-copy smoke test
         working-directory: rpc/build
         run: |
+          set -o pipefail
           rm -f /dev/shm/lcz_shm_proto* lcz_shm_proto_notify 2>/dev/null || true
           # 确认 /dev/shm 可用
           if [ ! -d /dev/shm ]; then
             echo "::warning ::CI 环境缺少 /dev/shm，跳过 SHM 测试"
             exit 0
           fi
-          ./bin/shm_proto_server &
+          ./bin/shm_proto_server > /tmp/shm_smoke_server.log 2>&1 &
           SERVER_PID=$!
-          # 等待服务端就绪（轮询监听端口或 SHM 文件，最多 5s）
+          trap 'kill $SERVER_PID 2>/dev/null || true; wait $SERVER_PID 2>/dev/null || true' EXIT
+          # 等待服务端就绪（轮询监听 unix socket，最多 5s）。
+          # SHM 段要等客户端 accept 后才创建，不能作为就绪信号。
+          READY=0
           for i in $(seq 1 50); do
-            if ls /dev/shm/lcz_shm_proto* >/dev/null 2>&1; then
+            if [ -S lcz_shm_proto_notify ]; then
               echo "Server SHM ready after ${i}00ms"
+              READY=1
               break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "::error ::SHM server exited before ready"
+              cat /tmp/shm_smoke_server.log
+              exit 1
             fi
             sleep 0.1
           done
-          timeout 10 ./bin/shm_proto_client 2>&1 | tee /tmp/shm_smoke.log
-          RET=$?
-          kill $SERVER_PID 2>/dev/null || true
-          wait $SERVER_PID 2>/dev/null || true
-          if [ $RET -eq 0 ] && grep -q "完成" /tmp/shm_smoke.log; then
+          if [ "$READY" -ne 1 ]; then
+            echo "::error ::SHM server not ready after 5s"
+            cat /tmp/shm_smoke_server.log
+            exit 1
+          fi
+          # pipefail + || RET 组合：客户端超时/非零退出不会被 tee 的 0 掩盖，
+          # 同时避免 -e 在 RET 赋值前直接退出而丢掉日志
+          RET=0
+          timeout 10 ./bin/shm_proto_client 2>&1 | tee /tmp/shm_smoke.log || RET=$?
+          kill "$SERVER_PID" 2>/dev/null || true
+          wait "$SERVER_PID" 2>/dev/null || true
+          if [ "$RET" -eq 0 ] && grep -q "完成" /tmp/shm_smoke.log; then
             echo "SHM smoke test PASSED"
           else
-            echo "::warning ::SHM smoke test failed (return=$RET)，不影响 CI 通过"
+            if [ "$RET" -ne 0 ]; then
+              echo "::error ::SHM client failed (exit=$RET)"
+            else
+              echo "::error ::SHM client output is missing the 完成 marker"
+            fi
+            cat /tmp/shm_smoke_server.log
+            exit 1
           fi
 
       # Prometheus /metrics 端到端 smoke test：
