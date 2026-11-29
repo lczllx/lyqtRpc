@@ -18,7 +18,25 @@
 #   WORKERS     服务端 worker 线程数（默认 4）
 #   PAYLOADS / THREAD_COUNTS / RING_SIZES
 #
+# 绑核（可选）：
+#   PIN=1       自动划分：前 WORKERS 个核给服务端，其余给客户端
+#   SERVER_CPUS / CLIENT_CPUS  显式 CPU 列表（taskset -c 格式，如 0,1），
+#               设置后覆盖 PIN 的自动划分；不设置则不绑核
+#
+# 延迟采样（传给客户端）：
+#   LCZ_MATRIX_LATENCY_SAMPLE=all|1|N  全量 / 每 N 个成功请求记录 1 个（默认 8）
+#   LCZ_MATRIX_LATENCY_CAP   每线程采样向量容量（默认 1M，全量模式 4M）
+#
+# 预设：
+#   MATRIX_QUICK=1  1 轮、3 s、16B/1KB、1/4 线程（冒烟）
+#   MATRIX_FULL=1   5 轮 + 全量延迟采样；显式设置的 REPS / 采样率优先
+#
 # 退出码：全部案例成功为 0；任一案例写 ERROR 行、或输出行格式不符为 1。
+#
+# 服务端统计（srv_* 列）：srv_user_ms / srv_sys_ms / srv_alloc 是服务端从
+# ready 到退出的增量（测量窗口），其余 srv_wr_* / rd_* / pad_* / tail_skips /
+# heap_* / fallbacks / notify_errors 是该进程传输计数器的累计值。客户端连接
+# 之前没有流量，因此计数器的累计值就是本次案例的量。
 # ==================================================================
 set -u
 set -o pipefail
@@ -44,6 +62,11 @@ THREAD_COUNTS=${THREAD_COUNTS:-"1 4 8"}
 RING_SIZES=${RING_SIZES:-"65536 1048576 8388608"}
 MAIN_RING=${MAIN_RING:-8388608}
 
+if [ "${MATRIX_FULL:-0}" = "1" ]; then
+  REPS=${REPS:-5}
+  export LCZ_MATRIX_LATENCY_SAMPLE=${LCZ_MATRIX_LATENCY_SAMPLE:-all}
+fi
+
 if [ "${MATRIX_QUICK:-0}" = "1" ]; then
   REPS=1
   WARMUP=1
@@ -51,6 +74,25 @@ if [ "${MATRIX_QUICK:-0}" = "1" ]; then
   PAYLOADS="16 1024"
   THREAD_COUNTS="1 4"
   RING_SIZES="1048576 8388608"
+fi
+
+# 绑核：显式 CPU 列表优先；PIN=1 按 worker 数自动切分。
+SERVER_CPUS=${SERVER_CPUS:-}
+CLIENT_CPUS=${CLIENT_CPUS:-}
+if [ "${PIN:-0}" = "1" ] && [ -z "$SERVER_CPUS" ] && [ -z "$CLIENT_CPUS" ]; then
+  NCPU=$(nproc)
+  if [ "$NCPU" -gt "$WORKERS" ]; then
+    SERVER_CPUS=$(seq -s, 0 $((WORKERS - 1)))
+    CLIENT_CPUS=$(seq -s, "$WORKERS" $((NCPU - 1)))
+  else
+    echo "[matrix] WARN: nproc=$NCPU <= workers=$WORKERS，PIN=1 不生效" >&2
+  fi
+fi
+if [ -n "$SERVER_CPUS" ] || [ -n "$CLIENT_CPUS" ]; then
+  if ! command -v taskset >/dev/null 2>&1; then
+    echo "[matrix] 需要 taskset 做 CPU 绑核" >&2
+    exit 1
+  fi
 fi
 
 RUN_DIR=$(mktemp -d /tmp/lcz_shm_matrix_run.XXXXXX)
@@ -70,7 +112,7 @@ trap cleanup EXIT INT TERM
 # 上次异常退出可能留下共享内存段（正常 SIGTERM 会自己清理）
 rm -f /dev/shm/lcz_shm_matrix_* 2>/dev/null
 
-if ! echo "path,mode,payload,threads,ring,workers,rep,wall_ms,ok,fail,qps,p50_us,p99_us,p999_us,alloc_per_req,wr_frames,wr_bytes,rd_frames,rd_bytes,pad_frames,pad_bytes,tail_skips,heap_frames,heap_bytes,fallbacks,notify_errors,user_ms,sys_ms" > "$OUT"; then
+if ! echo "path,mode,payload,threads,ring,workers,rep,wall_ms,ok,fail,qps,p50_us,p99_us,p999_us,alloc_per_req,wr_frames,wr_bytes,rd_frames,rd_bytes,pad_frames,pad_bytes,tail_skips,heap_frames,heap_bytes,fallbacks,notify_errors,user_ms,sys_ms,srv_user_ms,srv_sys_ms,srv_alloc,srv_wr_frames,srv_wr_bytes,srv_rd_frames,srv_rd_bytes,srv_pad_frames,srv_pad_bytes,srv_tail_skips,srv_heap_frames,srv_heap_bytes,srv_fallbacks,srv_notify_errors" > "$OUT"; then
   echo "[matrix] 无法写入 CSV: $OUT" >&2
   exit 1
 fi
@@ -98,20 +140,34 @@ record_error() {
   return 1
 }
 
+# 从服务端的 stats 行按固定顺序取 14 个值；缺失字段交给调用方校验
+server_stats_of() {
+  awk '{
+    for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+    print v["user_ms"], v["sys_ms"], v["alloc"], v["wr_frames"], v["wr_bytes"],
+          v["rd_frames"], v["rd_bytes"], v["pad_frames"], v["pad_bytes"],
+          v["tail_skips"], v["heap_frames"], v["heap_bytes"], v["fallbacks"],
+          v["notify_errors"]
+  }' <<< "$1"
+}
+
 # run_case <path> <mode> <payload> <threads> <ring> <rep>
 run_case() {
   local path=$1 mode=$2 payload=$3 threads=$4 ring=$5 rep=$6
   local srv_path notify env_disable line
+  local pin_srv=() pin_cli=()
   srv_path=$(server_path_of "$path")
   notify=$(notify_of "$path")
   env_disable=""
   [ "$path" = "flat-heap" ] && env_disable="LCZ_SHM_DISABLE_DIRECT_WRITE=1"
+  [ -n "$SERVER_CPUS" ] && pin_srv=(taskset -c "$SERVER_CPUS")
+  [ -n "$CLIENT_CPUS" ] && pin_cli=(taskset -c "$CLIENT_CPUS")
 
   rm -f "$RUN_DIR/$notify"
   (
     cd "$RUN_DIR" || exit 1
     # shellcheck disable=SC2086
-    exec env $env_disable "$SERVER" "$srv_path" "$ring" "$WORKERS"
+    exec env $env_disable "${pin_srv[@]}" "$SERVER" "$srv_path" "$ring" "$WORKERS"
   ) >"$RUN_DIR/server.log" 2>&1 &
   SERVER_PID=$!
 
@@ -138,7 +194,7 @@ run_case() {
   (
     cd "$RUN_DIR" || exit 1
     # shellcheck disable=SC2086
-    exec env $env_disable "$CLIENT" "$path" "$mode" "$payload" "$threads" "$DURATION" "$WARMUP"
+    exec env $env_disable "${pin_cli[@]}" "$CLIENT" "$path" "$mode" "$payload" "$threads" "$DURATION" "$WARMUP"
   ) >"$RUN_DIR/client.out" 2>>"$RUN_DIR/client.log"
   local client_rc=$?
   line=$(head -n 1 "$RUN_DIR/client.out")
@@ -178,7 +234,37 @@ run_case() {
       "CSV 字段数 ${#fields[@]}，期望 21"
     return 1
   fi
-  echo "$path,$mode,$payload,$threads,$ring,$WORKERS,$rep,$line" >> "$OUT"
+
+  # 服务端在收到 SIGTERM 后正常退出并打印 stats；没有这行说明统计契约被破坏。
+  # 不按行首锚定：dlmuduo 的 Poller::Poll() 调试日志不带换行，会把整份日志
+  # 连成一行把 stats 埋在中间，只提取 stats 子串再解析。
+  local stats_line srv_fields srv=() v
+  stats_line=$(grep -o '\[matrix_server\] stats[^[:cntrl:]]*' "$RUN_DIR/server.log" | tail -n 1)
+  stats_line=${stats_line#\[matrix_server\] stats }
+  if [ -z "$stats_line" ]; then
+    record_error "$path" "$mode" "$payload" "$threads" "$ring" "$rep" \
+      "server 未输出退出统计"
+    return 1
+  fi
+  srv_fields=$(server_stats_of "$stats_line")
+  read -r -a srv <<< "$srv_fields"
+  if [ "${#srv[@]}" -ne 14 ]; then
+    record_error "$path" "$mode" "$payload" "$threads" "$ring" "$rep" \
+      "server 统计字段数 ${#srv[@]}，期望 14"
+    return 1
+  fi
+  for v in "${srv[@]}"; do
+    case "$v" in
+      ''|*[!0-9]*)
+        record_error "$path" "$mode" "$payload" "$threads" "$ring" "$rep" \
+          "server 统计字段非法: $stats_line"
+        return 1
+        ;;
+    esac
+  done
+  local srv_csv
+  srv_csv=$(IFS=,; echo "${srv[*]}")
+  echo "$path,$mode,$payload,$threads,$ring,$WORKERS,$rep,$line,$srv_csv" >> "$OUT"
 }
 
 # 跑一个案例并按结果计数；失败不中断矩阵，最后统一以非零退出码报告
@@ -192,6 +278,7 @@ run_case_counted() {
 
 echo "[matrix] 输出: $OUT" >&2
 echo "[matrix] reps=$REPS warmup=${WARMUP}s duration=${DURATION}s workers=$WORKERS" >&2
+echo "[matrix] server_cpus=${SERVER_CPUS:-none} client_cpus=${CLIENT_CPUS:-none} latency_sample=${LCZ_MATRIX_LATENCY_SAMPLE:-8}" >&2
 
 # 1) 主矩阵：四条路径 × payload × 线程数（8MB 环）
 for rep in $(seq 1 "$REPS"); do

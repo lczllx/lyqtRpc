@@ -64,7 +64,9 @@ if(LCZ_HAVE_FLATBUFFERS)
   target_include_directories(shm_benchmark_matrix_client PRIVATE ${FLATBUFFERS_GEN_DIR})
   set_target_properties(shm_benchmark_matrix_client PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-  add_executable(shm_benchmark_matrix_server shm_benchmark_matrix_server.cc)
+  # 服务端也链分配计数实现：与客户端同口径统计每请求堆分配，operator new
+  # 替换只作用于各自进程。
+  add_executable(shm_benchmark_matrix_server shm_benchmark_matrix_server.cc bench_alloc_counter.cc)
   target_link_libraries(shm_benchmark_matrix_server PRIVATE lcz_rpc lcz_flatbuf)
   target_include_directories(shm_benchmark_matrix_server PRIVATE ${FLATBUFFERS_GEN_DIR})
   set_target_properties(shm_benchmark_matrix_server PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
