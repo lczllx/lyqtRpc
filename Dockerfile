@@ -35,11 +35,14 @@ WORKDIR /src
 COPY rpc/ /src/rpc/
 COPY gateway/ /src/gateway/
 
-# 若 clone 时没用 --recursive，dlmuduo 子模块目录为空 → 自动下载
+# 若 clone 时没用 --recursive，dlmuduo 子模块目录为空 → 自动下载。
+# 下载固定在子模块指向的 commit（与 git ls-tree HEAD rpc/muduo 一致），
+# 不用 main 分支：否则镜像里的 dlmuduo 会随上游漂移，与源码树记录不同。
+# 升级子模块时这个 hash 要一起改。
 RUN if [ ! -f /src/rpc/muduo/CMakeLists.txt ]; then \
         echo ">>> dlmuduo 子模块未初始化，自动拉取..."; \
         mkdir -p /src/rpc/muduo && \
-        wget -qO- https://github.com/lczllx/dlmuduo/archive/refs/heads/main.tar.gz | \
+        wget -qO- https://github.com/lczllx/dlmuduo/archive/dac8809cd5573d13f4d0f4dbca7f406537d2be9e.tar.gz | \
         tar -xz --strip-components=1 -C /src/rpc/muduo && \
         echo ">>> dlmuduo 拉取完成"; \
     fi
