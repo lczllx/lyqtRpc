@@ -78,6 +78,10 @@ OUT=/tmp/shm_matrix_2026-11-29.csv ./run_shm_matrix.sh
 
 快速冒烟（1 轮、3 s、16B/1KB、1/4 线程）：`MATRIX_QUICK=1 ./run_shm_matrix.sh`。
 脚本可覆盖 `REPS/WARMUP/DURATION/WORKERS/PAYLOADS/THREAD_COUNTS/RING_SIZES/MAIN_RING`。
+绑核：`PIN=1` 按 worker 数自动划分服务端/客户端核，或用 `SERVER_CPUS`/`CLIENT_CPUS`
+指定 `taskset -c` 列表。延迟采样：`LCZ_MATRIX_LATENCY_SAMPLE=all` 记录全量，
+`N` 为每 N 个成功请求记录 1 个（默认 8）；`LCZ_MATRIX_LATENCY_CAP` 覆盖每线程容量。
+`MATRIX_FULL=1` 预设 5 轮 + 全量采样（显式设置的值优先）。
 
 ## 4. 数据完整性
 
@@ -227,8 +231,10 @@ JSON 降到 0.51×。这是语义参照，默认应使用每线程一个 client�
 ## 7. 局限
 
 - 计数与 CPU 都只覆盖客户端进程；服务端 worker 的分配、拷贝和 CPU 未测量。
-- 延迟是每 8 个成功请求采样 1 个的近似分位数；未实现全量采样模式。
-- 无 CPU 绑核；机器是共享 VM。flat 16B 的 1 线程组存在双峰（P50 8 µs 与 20 µs 两种运行，
+- 本文数据的延迟是每 8 个成功请求采样 1 个的近似分位数；脚本现已支持
+  `LCZ_MATRIX_LATENCY_SAMPLE=all` 全量采样，但下表未使用。
+- 本文数据未绑核（脚本现已支持 `PIN=1` / `SERVER_CPUS` / `CLIENT_CPUS`）；机器是共享 VM。
+  flat 16B 的 1 线程组存在双峰（P50 8 µs 与 20 µs 两种运行，
   QPS 42k–92k），因此表中给中位数与重复区间，不取单次值。4 线程组重复区间明显更紧。
 - 8 线程组的失败是客户端超订下的 send 失败或 5 s 等待超时，未逐条区分。
 - 本矩阵只比较本仓库四条路径，不含与 brpc 等其它 RPC 实现的横向对比。

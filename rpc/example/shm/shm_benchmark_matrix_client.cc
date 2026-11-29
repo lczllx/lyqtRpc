@@ -12,6 +12,11 @@
 //   shared      所有线程共用一个 client（通道写锁串行化；只做语义说明）
 //
 // 用法: shm_benchmark_matrix_client <path> <mode> <payload> <threads> <duration_s> <warmup_s>
+// 延迟采样:
+//   LCZ_MATRIX_LATENCY_SAMPLE=all|1 记录每个成功请求，N(≥2) 每 N 个记录 1 个，
+//   默认 8。LCZ_MATRIX_LATENCY_CAP 覆盖每线程采样向量容量（默认 1M，全量 4M）。
+//   容量在预热前预留，溢出只计数不扩容，丢弃数打印在 stderr 的 lat_dropped。
+//
 // 输出: stdout 一行 CSV；stderr 人类可读摘要。
 //   CSV,path,mode,payload,threads,wall_ms,ok,fail,qps,p50,p99,p999,
 //   alloc_per_req,wr_frames,wr_bytes,rd_frames,rd_bytes,pad_frames,
@@ -57,9 +62,33 @@ namespace
         int warmup = 2;
     };
 
-    // 每 8 个成功请求采样 1 个延迟：向量容量在预热开始前一次性预留，
-    // 测量窗口内不再扩容，避免统计本身污染"每请求堆分配次数"。
-    constexpr uint64_t kLatencySampleMask = 7;
+    // 每 N 个成功请求采样 1 个延迟，默认 N=8；LCZ_MATRIX_LATENCY_SAMPLE=all
+    // （或 1）记录全量。向量容量在预热开始前一次性预留，测量窗口内不再扩容，
+    // 避免统计本身污染"每请求堆分配次数"；达到上限后停止记录并在 stderr
+    // 报告丢弃数，同样是为了不改动测量窗口内的分配行为。
+    uint64_t g_latency_sample = 8;
+    size_t g_latency_cap = 1u << 20;
+    std::atomic<uint64_t> g_latency_dropped{0};
+
+    void configure_latency()
+    {
+        if (const char *v = std::getenv("LCZ_MATRIX_LATENCY_SAMPLE"))
+        {
+            const std::string s(v);
+            g_latency_sample = s == "all" ? 1 : std::strtoull(v, nullptr, 10);
+            if (g_latency_sample == 0)
+                g_latency_sample = 8;
+        }
+        // 全量模式默认容量 ×4（16MB/线程），够 20 万 QPS × 10 秒 × 8 线程；
+        // 极端吞吐仍溢出时宁可丢弃并报告，也不在测量窗口内扩容。
+        g_latency_cap = g_latency_sample == 1 ? (size_t{1} << 22) : (size_t{1} << 20);
+        if (const char *v = std::getenv("LCZ_MATRIX_LATENCY_CAP"))
+        {
+            const uint64_t cap = std::strtoull(v, nullptr, 10);
+            if (cap > 0)
+                g_latency_cap = static_cast<size_t>(cap);
+        }
+    }
 
     struct Sample
     {
@@ -102,9 +131,14 @@ namespace
                 continue;
             }
             ++s.ok;
-            if ((s.ok & kLatencySampleMask) == 1)
-                s.us.push_back(static_cast<uint32_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count()));
+            if (g_latency_sample == 1 || (s.ok % g_latency_sample) == 0)
+            {
+                if (s.us.size() < g_latency_cap)
+                    s.us.push_back(static_cast<uint32_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count()));
+                else
+                    g_latency_dropped.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -211,6 +245,8 @@ namespace
                   << " rd_copies=" << (p1.rd_frames - p0.rd_frames)
                   << " heap_frames=" << (p1.heap_frames - p0.heap_frames)
                   << " fallbacks=" << (p1.fallbacks - p0.fallbacks)
+                  << " sample_every=" << g_latency_sample
+                  << " lat_dropped=" << g_latency_dropped.load()
                   << std::endl;
     }
 
@@ -218,7 +254,7 @@ namespace
 
     void run_json(const Args &a, const std::string &payload, int idx, Sample &s, SpinBarrier &bar)
     {
-        s.us.reserve(1u << 20);
+        s.us.reserve(g_latency_cap);
         const std::string rid = "bench-" + std::to_string(idx);
         lcz_rpc::ShmClient client(kNotifyJson);
         std::mutex mtx;
@@ -272,7 +308,7 @@ namespace
 
     void run_proto(const Args &a, const std::string &payload, int idx, Sample &s, SpinBarrier &bar)
     {
-        s.us.reserve(1u << 20);
+        s.us.reserve(g_latency_cap);
         const std::string rid = "bench-" + std::to_string(idx);
         lcz_rpc::ShmClientProto client(kNotifyProto);
         std::mutex mtx;
@@ -324,7 +360,7 @@ namespace
 
     void run_flat(const Args &a, const std::string &payload, int idx, Sample &s, SpinBarrier &bar)
     {
-        s.us.reserve(1u << 20);
+        s.us.reserve(g_latency_cap);
         const std::string rid = "bench-" + std::to_string(idx);
         const std::span<const uint8_t> bytes(
             reinterpret_cast<const uint8_t *>(payload.data()), payload.size());
@@ -385,7 +421,7 @@ namespace
     template <typename Round>
     void run_shared_slot(const Args &a, Sample &s, SpinBarrier &bar, Round round)
     {
-        s.us.reserve(1u << 20);
+        s.us.reserve(g_latency_cap);
         measure_loop(Clock::now() + std::chrono::seconds(a.warmup), false, s, round);
         bar.wait();
         measure_loop(Clock::now() + std::chrono::seconds(a.duration), true, s, round);
@@ -553,6 +589,7 @@ int main(int argc, char *argv[])
         ::setenv("LCZ_SHM_DISABLE_DIRECT_WRITE", "1", 1);
     }
     lcz::LoggerManager::getInstance().rootLogger()->setLevel(lcz::LogLevel::value::ERROR);
+    configure_latency();
 
     if (a.mode == "shared")
     {
