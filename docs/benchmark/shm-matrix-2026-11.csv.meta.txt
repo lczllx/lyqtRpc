@@ -1,0 +1,20 @@
+# run_shm_matrix.sh metadata
+start_utc=2026-11-30T03:36:19Z
+commit=2458f33b4d28-dirty branch=main
+build_dir=/home/lcz/dev_version/lyqtRpc/rpc/build-bench
+cmake_build_type=Release
+cmake_cxx_flags=
+cmake_cxx_flags_release=-O3 -DNDEBUG
+lcz_shm_profile=ON
+compiler=c++ (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0
+cpu=Intel(R) Xeon(R) Platinum 8336C CPU @ 2.30GHz
+logical_cpus=4 kernel=5.15.0-100-generic
+reps=3 warmup=2s duration=10s workers=4
+payloads=16 1024 65536 1048576 thread_counts=1 4 8 ring_sizes=65536 1048576 8388608 main_ring=8388608
+server_cpus=none client_cpus=none
+latency_sample=all latency_cap=default
+end_utc=2026-11-30T04:17:32Z
+csv=/tmp/matrix_run/final/shm-matrix-2026-11.csv
+csv_lines=187 csv_data_rows=186 csv_error_rows=0
+csv_columns=44 csv_bad_column_rows=0 csv_sha256=a78e512763bbe4b9649ae0d307521b2b054cded530e26225218547d4926c35c7
+result=PASS ok=186 total=186
