@@ -18,7 +18,7 @@
 //   容量在预热前预留，溢出只计数不扩容，丢弃数打印在 stderr 的 lat_dropped。
 //
 // 输出: stdout 一行 CSV；stderr 人类可读摘要。
-//   CSV,path,mode,payload,threads,wall_ms,ok,fail,qps,p50,p99,p999,
+//   CSV,path,mode,payload,threads,wall_ms,ok,fail,send_fail,resp_timeout,qps,p50,p99,p999,
 //   alloc_per_req,wr_frames,wr_bytes,rd_frames,rd_bytes,pad_frames,
 //   pad_bytes,tail_skips,heap_frames,heap_bytes,fallbacks,notify_errors,
 //   user_ms,sys_ms
@@ -95,6 +95,18 @@ namespace
         std::vector<uint32_t> us;
         uint64_t ok = 0;
         uint64_t fail = 0;
+        // 失败分两类记：写路径拒绝（send/send_flat 返回 false）与 5s 响应
+        // 超时。连接失败只计入 fail，因此 fail > send_fail + timeout 说明
+        // 是连接阶段失败，而不是测量窗口内的请求失败。
+        uint64_t send_fail = 0;
+        uint64_t timeout = 0;
+    };
+
+    enum class RoundResult
+    {
+        Ok,
+        SendFail,
+        Timeout,
     };
 
     class SpinBarrier
@@ -119,13 +131,17 @@ namespace
         while (Clock::now() < deadline)
         {
             auto t1 = Clock::now();
-            bool ok = round();
+            const RoundResult r = round("echo");
             auto t2 = Clock::now();
             if (!measure)
                 continue;
-            if (!ok)
+            if (r != RoundResult::Ok)
             {
                 ++s.fail;
+                if (r == RoundResult::SendFail)
+                    ++s.send_fail;
+                else
+                    ++s.timeout;
                 // 失败路径别空转烧满一个核，干扰同机其它线程的延迟
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
                 continue;
@@ -203,12 +219,14 @@ namespace
               int64_t wall_ms, double user_ms, double sys_ms, uint64_t alloc_delta,
               const ProfileSnap &p0, const ProfileSnap &p1)
     {
-        uint64_t ok = 0, fail = 0;
+        uint64_t ok = 0, fail = 0, send_fail = 0, timeout = 0;
         std::vector<uint32_t> all;
         for (auto &s : samples)
         {
             ok += s.ok;
             fail += s.fail;
+            send_fail += s.send_fail;
+            timeout += s.timeout;
             all.insert(all.end(), s.us.begin(), s.us.end());
         }
         std::sort(all.begin(), all.end());
@@ -219,7 +237,8 @@ namespace
         const double alloc_per_req = ok > 0 ? static_cast<double>(alloc_delta) / ok : 0.0;
 
         std::cout << "CSV," << a.path << ',' << a.mode << ',' << a.payload << ',' << a.threads
-                  << ',' << wall_ms << ',' << ok << ',' << fail << ',' << qps
+                  << ',' << wall_ms << ',' << ok << ',' << fail
+                  << ',' << send_fail << ',' << timeout << ',' << qps
                   << ',' << p50 << ',' << p99 << ',' << p999
                   << ',' << alloc_per_req
                   << ',' << (p1.wr_frames - p0.wr_frames)
@@ -239,6 +258,7 @@ namespace
                   << " payload=" << a.payload << " threads=" << a.threads
                   << " wall=" << wall_ms << "ms qps=" << static_cast<uint64_t>(qps)
                   << " ok=" << ok << " fail=" << fail
+                  << " send_fail=" << send_fail << " timeout=" << timeout
                   << " p50=" << p50 << "us p99=" << p99 << "us p999=" << p999 << "us"
                   << " alloc/req=" << alloc_per_req
                   << " wr_copies=" << (p1.wr_frames - p0.wr_frames)
@@ -283,7 +303,7 @@ namespace
 
         Json::Value params;
         params["data"] = payload;
-        auto round = [&]() -> bool
+        auto round = [&](const char *method) -> RoundResult
         {
             auto req = lcz_rpc::MessageFactory::create<lcz_rpc::RpcRequest>();
             {
@@ -292,16 +312,20 @@ namespace
             }
             req->setId(rid);
             req->setMsgType(lcz_rpc::MsgType::REQ_RPC);
-            req->setMethod("echo");
+            req->setMethod(method);
             req->setParams(params);
             if (!client.send(req))
-                return false;
+                return RoundResult::SendFail;
             std::unique_lock<std::mutex> lk(mtx);
             return cv.wait_for(lk, std::chrono::seconds(5), [&]
-                               { return got; });
+                               { return got; })
+                       ? RoundResult::Ok
+                       : RoundResult::Timeout;
         };
         measure_loop(Clock::now() + std::chrono::seconds(a.warmup), false, s, round);
         bar.wait();
+        // 预热结束、测量开始：通知服务端把统计基线移到这一刻
+        round("__measure_mark");
         measure_loop(Clock::now() + std::chrono::seconds(a.duration), true, s, round);
         client.shutdown();
     }
@@ -335,7 +359,7 @@ namespace
             return;
         }
 
-        auto round = [&]() -> bool
+        auto round = [&](const char *method) -> RoundResult
         {
             auto req = lcz_rpc::MessageFactory::create<lcz_rpc::ProtoRpcRequest>();
             {
@@ -344,16 +368,20 @@ namespace
             }
             req->setId(rid);
             req->setMsgType(lcz_rpc::MsgType::REQ_RPC_PROTO);
-            req->setMethod("echo");
+            req->setMethod(method);
             req->setBody(payload);
             if (!client.send(req))
-                return false;
+                return RoundResult::SendFail;
             std::unique_lock<std::mutex> lk(mtx);
             return cv.wait_for(lk, std::chrono::seconds(5), [&]
-                               { return got; });
+                               { return got; })
+                       ? RoundResult::Ok
+                       : RoundResult::Timeout;
         };
         measure_loop(Clock::now() + std::chrono::seconds(a.warmup), false, s, round);
         bar.wait();
+        // 预热结束、测量开始：通知服务端把统计基线移到这一刻
+        round("__measure_mark");
         measure_loop(Clock::now() + std::chrono::seconds(a.duration), true, s, round);
         client.shutdown();
     }
@@ -384,20 +412,24 @@ namespace
             return;
         }
 
-        auto round = [&]() -> bool
+        auto round = [&](const char *method) -> RoundResult
         {
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 got = false;
             }
-            if (!client.send_flat(rid, "echo", "", "", bytes))
-                return false;
+            if (!client.send_flat(rid, method, "", "", bytes))
+                return RoundResult::SendFail;
             std::unique_lock<std::mutex> lk(mtx);
             return cv.wait_for(lk, std::chrono::seconds(5), [&]
-                               { return got; });
+                               { return got; })
+                       ? RoundResult::Ok
+                       : RoundResult::Timeout;
         };
         measure_loop(Clock::now() + std::chrono::seconds(a.warmup), false, s, round);
         bar.wait();
+        // 预热结束、测量开始：通知服务端把统计基线移到这一刻
+        round("__measure_mark");
         measure_loop(Clock::now() + std::chrono::seconds(a.duration), true, s, round);
         client.shutdown();
     }
@@ -424,6 +456,8 @@ namespace
         s.us.reserve(g_latency_cap);
         measure_loop(Clock::now() + std::chrono::seconds(a.warmup), false, s, round);
         bar.wait();
+        // 预热结束、测量开始：通知服务端把统计基线移到这一刻
+        round("__measure_mark");
         measure_loop(Clock::now() + std::chrono::seconds(a.duration), true, s, round);
     }
 
@@ -461,7 +495,7 @@ namespace
         {
             ths.emplace_back([&, t]()
                              {
-                auto round = [&, t]() -> bool {
+                auto round = [&, t](const char *method) -> RoundResult {
                     {
                         std::lock_guard<std::mutex> lk(slots.mtx);
                         slots.done[static_cast<size_t>(t)] = false;
@@ -469,14 +503,14 @@ namespace
                     auto req = lcz_rpc::MessageFactory::create<lcz_rpc::RpcRequest>();
                     req->setId(slots.rid[static_cast<size_t>(t)]);
                     req->setMsgType(lcz_rpc::MsgType::REQ_RPC);
-                    req->setMethod("echo");
+                    req->setMethod(method);
                     req->setParams(params);
                     if (!client.send(req))
-                        return false;
+                        return RoundResult::SendFail;
                     std::unique_lock<std::mutex> lk(slots.mtx);
                     return slots.cv.wait_for(lk, std::chrono::seconds(5), [&] {
                         return slots.done[static_cast<size_t>(t)];
-                    });
+                    }) ? RoundResult::Ok : RoundResult::Timeout;
                 };
                 run_shared_slot(a, samples[static_cast<size_t>(t)], bar, round); });
         }
@@ -530,18 +564,18 @@ namespace
         {
             ths.emplace_back([&, t]()
                              {
-                auto round = [&, t]() -> bool {
+                auto round = [&, t](const char *method) -> RoundResult {
                     {
                         std::lock_guard<std::mutex> lk(slots.mtx);
                         slots.done[static_cast<size_t>(t)] = false;
                     }
                     const auto id = slots.rid[static_cast<size_t>(t)];
-                    if (!client.send_flat(id, "echo", "", "", bytes))
-                        return false;
+                    if (!client.send_flat(id, method, "", "", bytes))
+                        return RoundResult::SendFail;
                     std::unique_lock<std::mutex> lk(slots.mtx);
                     return slots.cv.wait_for(lk, std::chrono::seconds(5), [&] {
                         return slots.done[static_cast<size_t>(t)];
-                    });
+                    }) ? RoundResult::Ok : RoundResult::Timeout;
                 };
                 run_shared_slot(a, samples[static_cast<size_t>(t)], bar, round); });
         }

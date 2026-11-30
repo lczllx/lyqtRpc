@@ -52,11 +52,39 @@ namespace
                 ru.ru_stime.tv_sec * 1000L + ru.ru_stime.tv_usec / 1000L};
     }
 
-    // ready 行打印时记基线；退出时的 stats 行只输出测量窗口内的增量，
-    // 避免把进程启动、监听 socket、建 SHM 段的开销算进每请求统计。
+    // 基线在两个点之间移动：ready 行打印时先记一次（进程启动/建段开销不计入），
+    // 客户端预热结束后、进入测量窗口前会发一个 method="__measure_mark" 的请求，
+    // 收到后把基线移到该时刻。这样 stats 行只覆盖测量窗口，不含 2s 预热。
     long g_ready_user_ms = 0;
     long g_ready_sys_ms = 0;
     uint64_t g_ready_alloc = 0;
+
+    struct ProfileBase
+    {
+        uint64_t wr_frames = 0, wr_bytes = 0, rd_frames = 0, rd_bytes = 0;
+        uint64_t pad_frames = 0, pad_bytes = 0, tail_skips = 0;
+        uint64_t heap_frames = 0, heap_bytes = 0, fallbacks = 0, notify_errors = 0;
+    };
+    ProfileBase g_ready_profile;
+    std::atomic<bool> g_measure_marked{false};
+
+    ProfileBase profile_now()
+    {
+        auto &p = lcz_rpc::shm_profile();
+        return {
+            p.write_copy_frames.load(std::memory_order_relaxed),
+            p.write_copy_bytes.load(std::memory_order_relaxed),
+            p.read_copy_frames.load(std::memory_order_relaxed),
+            p.read_copy_bytes.load(std::memory_order_relaxed),
+            p.pad_frames.load(std::memory_order_relaxed),
+            p.pad_bytes.load(std::memory_order_relaxed),
+            p.tail_skips.load(std::memory_order_relaxed),
+            p.heap_flat_frames.load(std::memory_order_relaxed),
+            p.heap_flat_bytes.load(std::memory_order_relaxed),
+            p.fallbacks.load(std::memory_order_relaxed),
+            p.notify_errors.load(std::memory_order_relaxed),
+        };
+    }
 
     std::string ready_fields()
     {
@@ -64,30 +92,47 @@ namespace
         g_ready_user_ms = c.user;
         g_ready_sys_ms = c.sys;
         g_ready_alloc = lcz_bench::alloc_count();
+        g_ready_profile = profile_now();
         return " alloc=" + std::to_string(g_ready_alloc) +
                " user_ms=" + std::to_string(g_ready_user_ms) +
                " sys_ms=" + std::to_string(g_ready_sys_ms);
     }
 
+    // 客户端每条发送线程在预热/测量交界处各发一个 mark 请求；第一个到达的
+    // 把基线移到测量窗口起点，其后的 mark（≤线程数）算在窗口内，可忽略。
+    void mark_measure_window(std::string_view method)
+    {
+        if (method != "__measure_mark")
+            return;
+        bool expected = false;
+        if (!g_measure_marked.compare_exchange_strong(expected, true))
+            return;
+        auto c = cpu_now();
+        g_ready_user_ms = c.user;
+        g_ready_sys_ms = c.sys;
+        g_ready_alloc = lcz_bench::alloc_count();
+        g_ready_profile = profile_now();
+    }
+
     void print_stats()
     {
         auto c = cpu_now();
-        auto &p = lcz_rpc::shm_profile();
+        auto p = profile_now();
         std::cout << "[matrix_server] stats"
                   << " user_ms=" << (c.user - g_ready_user_ms)
                   << " sys_ms=" << (c.sys - g_ready_sys_ms)
                   << " alloc=" << (lcz_bench::alloc_count() - g_ready_alloc)
-                  << " wr_frames=" << p.write_copy_frames.load(std::memory_order_relaxed)
-                  << " wr_bytes=" << p.write_copy_bytes.load(std::memory_order_relaxed)
-                  << " rd_frames=" << p.read_copy_frames.load(std::memory_order_relaxed)
-                  << " rd_bytes=" << p.read_copy_bytes.load(std::memory_order_relaxed)
-                  << " pad_frames=" << p.pad_frames.load(std::memory_order_relaxed)
-                  << " pad_bytes=" << p.pad_bytes.load(std::memory_order_relaxed)
-                  << " tail_skips=" << p.tail_skips.load(std::memory_order_relaxed)
-                  << " heap_frames=" << p.heap_flat_frames.load(std::memory_order_relaxed)
-                  << " heap_bytes=" << p.heap_flat_bytes.load(std::memory_order_relaxed)
-                  << " fallbacks=" << p.fallbacks.load(std::memory_order_relaxed)
-                  << " notify_errors=" << p.notify_errors.load(std::memory_order_relaxed)
+                  << " wr_frames=" << (p.wr_frames - g_ready_profile.wr_frames)
+                  << " wr_bytes=" << (p.wr_bytes - g_ready_profile.wr_bytes)
+                  << " rd_frames=" << (p.rd_frames - g_ready_profile.rd_frames)
+                  << " rd_bytes=" << (p.rd_bytes - g_ready_profile.rd_bytes)
+                  << " pad_frames=" << (p.pad_frames - g_ready_profile.pad_frames)
+                  << " pad_bytes=" << (p.pad_bytes - g_ready_profile.pad_bytes)
+                  << " tail_skips=" << (p.tail_skips - g_ready_profile.tail_skips)
+                  << " heap_frames=" << (p.heap_frames - g_ready_profile.heap_frames)
+                  << " heap_bytes=" << (p.heap_bytes - g_ready_profile.heap_bytes)
+                  << " fallbacks=" << (p.fallbacks - g_ready_profile.fallbacks)
+                  << " notify_errors=" << (p.notify_errors - g_ready_profile.notify_errors)
                   << std::endl;
     }
 }
@@ -117,6 +162,7 @@ int main(int argc, char *argv[])
                                   {
             auto req = std::dynamic_pointer_cast<lcz_rpc::RpcRequest>(msg);
             if (!req) return;
+            mark_measure_window(req->method());
             auto resp = lcz_rpc::MessageFactory::create<lcz_rpc::RpcResponse>();
             resp->setId(req->rid());
             resp->setMsgType(lcz_rpc::MsgType::RSP_RPC);
@@ -146,6 +192,7 @@ int main(int argc, char *argv[])
                                   {
             auto req = std::dynamic_pointer_cast<lcz_rpc::ProtoRpcRequest>(msg);
             if (!req) return;
+            mark_measure_window(req->method());
             auto resp = lcz_rpc::MessageFactory::create<lcz_rpc::ProtoRpcResponse>();
             resp->setId(req->rid());
             resp->setMsgType(lcz_rpc::MsgType::RSP_RPC_PROTO);
@@ -175,7 +222,9 @@ int main(int argc, char *argv[])
                                  lcz_rpc::FlatResponseWriter &resp)
                               {
             resp.set_id(lcz_rpc::ShmZcReader::strview(req.id()));
-            if (lcz_rpc::ShmZcReader::strview(req.method()) != "echo") {
+            const std::string_view method = lcz_rpc::ShmZcReader::strview(req.method());
+            mark_measure_window(method);
+            if (method != "echo") {
                 resp.set_rcode(static_cast<int>(lcz_rpc::RespCode::SERVICE_NOT_FOUND));
                 resp.set_result({});
             } else {

@@ -33,10 +33,14 @@
 #
 # 退出码：全部案例成功为 0；任一案例写 ERROR 行、或输出行格式不符为 1。
 #
-# 服务端统计（srv_* 列）：srv_user_ms / srv_sys_ms / srv_alloc 是服务端从
-# ready 到退出的增量（测量窗口），其余 srv_wr_* / rd_* / pad_* / tail_skips /
-# heap_* / fallbacks / notify_errors 是该进程传输计数器的累计值。客户端连接
-# 之前没有流量，因此计数器的累计值就是本次案例的量。
+# 服务端统计（srv_* 列）：客户端预热结束、进入测量窗口前会发一个
+# method="__measure_mark" 请求，服务端收到后把 CPU/分配/传输计数器的基线移到
+# 该时刻；srv_* 全是相对这条基线的增量，即测量窗口内的服务端开销。
+# 客户端连接前没有流量，mark 之前的预热流量不计入。
+#
+# 同目录同时写 $OUT.meta.txt：commit/分支、CMake 构建参数、编译器与机器信息、
+# 矩阵参数，以及跑完后的 CSV 行数/列数/ERROR 行/字段漂移行/sha256。
+# 报告引用数据时连同它一起引用。
 # ==================================================================
 set -u
 set -o pipefail
@@ -53,7 +57,8 @@ if [ ! -x "$CLIENT" ] || [ ! -x "$SERVER" ]; then
 fi
 
 OUT=${OUT:-/tmp/lcz_shm_matrix.csv}
-REPS=${REPS:-3}
+# REPS 的默认值放在预设块之后：预设里的 ${REPS:-5} 只有在这之前未赋值才生效。
+REPS=${REPS:-}
 WARMUP=${WARMUP:-2}
 DURATION=${DURATION:-10}
 WORKERS=${WORKERS:-4}
@@ -75,6 +80,8 @@ if [ "${MATRIX_QUICK:-0}" = "1" ]; then
   THREAD_COUNTS="1 4"
   RING_SIZES="1048576 8388608"
 fi
+
+REPS=${REPS:-3}
 
 # 绑核：显式 CPU 列表优先；PIN=1 按 worker 数自动切分。
 SERVER_CPUS=${SERVER_CPUS:-}
@@ -100,6 +107,84 @@ SERVER_PID=""
 CASES_OK=0
 CASES_FAILED=0
 
+# 与 CSV 同目录保存的运行元数据：代码版本、构建参数、矩阵参数，以及结束时
+# 的 CSV 校验（行数/列数/ERROR 行/字段数漂移/sha256）。报告引用数据时必须
+# 连同这份元数据一起引用，才能说清数字对应哪版代码、什么口径。
+META=${META:-$OUT.meta.txt}
+
+# 同一 OUT 只允许一个实例写入。否则后启动的实例用 `>` 清空 CSV 之后，
+# 先启动的实例仍会继续追加（它按自己的节奏逐案例运行），两份数据混在一起，
+# 且后者的 meta 校验会在错误的时刻给前者写结论。
+LOCK_FILE=${LOCK_FILE:-$OUT.lock}
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "[matrix] 已有实例在写 $OUT（锁 $LOCK_FILE 被占用），拒绝并发运行" >&2
+  rm -rf "$RUN_DIR"
+  exit 1
+fi
+
+build_info() {
+  local key=$1 build_dir cache
+  build_dir=$(cd "$BIN_DIR/.." 2>/dev/null && pwd) || { echo "unknown"; return; }
+  cache=$build_dir/CMakeCache.txt
+  [ -f "$cache" ] || { echo "unknown"; return; }
+  sed -n "s/^${key}:[^=]*=//p" "$cache" | head -n 1
+}
+
+compiler_info() {
+  local cxx
+  cxx=$(build_info CMAKE_CXX_COMPILER)
+  if [ "$cxx" = "unknown" ] || [ -z "$cxx" ]; then
+    cxx=g++
+  fi
+  "$cxx" --version 2>/dev/null | head -n 1 || echo "unknown"
+}
+
+write_meta_start() {
+  local commit
+  commit=$(git -C "$SCRIPT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+  if [ "$commit" != "unknown" ] &&
+     [ -n "$(git -C "$SCRIPT_DIR" status --porcelain --untracked-files=no 2>/dev/null | head -n 1)" ]; then
+    commit="${commit}-dirty"
+  fi
+  {
+    echo "# run_shm_matrix.sh metadata"
+    echo "start_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "commit=$commit branch=$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+    echo "build_dir=$(cd "$BIN_DIR/.." 2>/dev/null && pwd || echo unknown)"
+    echo "cmake_build_type=$(build_info CMAKE_BUILD_TYPE)"
+    echo "cmake_cxx_flags=$(build_info CMAKE_CXX_FLAGS)"
+    echo "cmake_cxx_flags_release=$(build_info CMAKE_CXX_FLAGS_RELEASE)"
+    echo "lcz_shm_profile=$(build_info LCZ_SHM_PROFILE)"
+    echo "compiler=$(compiler_info)"
+    echo "cpu=$(awk -F: '/model name/{sub(/^ /,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null || echo unknown)"
+    echo "logical_cpus=$(nproc) kernel=$(uname -r)"
+    echo "reps=$REPS warmup=${WARMUP}s duration=${DURATION}s workers=$WORKERS"
+    echo "payloads=$PAYLOADS thread_counts=$THREAD_COUNTS ring_sizes=$RING_SIZES main_ring=$MAIN_RING"
+    echo "server_cpus=${SERVER_CPUS:-none} client_cpus=${CLIENT_CPUS:-none}"
+    echo "latency_sample=${LCZ_MATRIX_LATENCY_SAMPLE:-8} latency_cap=${LCZ_MATRIX_LATENCY_CAP:-default}"
+  } > "$META"
+}
+
+finalize_meta() {
+  local result=$1 cols lines error_rows data_rows bad_cols sha
+  cols=$(head -n 1 "$OUT" | awk -F, '{print NF}')
+  lines=$(wc -l < "$OUT" | tr -d ' ')
+  error_rows=$(grep -c ',ERROR$' "$OUT" 2>/dev/null || true)
+  error_rows=${error_rows:-0}
+  # ERROR 行只有前 8 列，是失败占位行，不参与列数一致性检查
+  bad_cols=$(awk -F, -v want="$cols" '$NF != "ERROR" && NF != want' "$OUT" | wc -l | tr -d ' ')
+  data_rows=$((lines - 1 - error_rows))
+  sha=$(sha256sum "$OUT" | awk '{print $1}')
+  {
+    echo "end_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "csv=$OUT"
+    echo "csv_lines=$lines csv_data_rows=$data_rows csv_error_rows=$error_rows"
+    echo "csv_columns=$cols csv_bad_column_rows=$bad_cols csv_sha256=$sha"
+    echo "result=$result ok=$CASES_OK total=$((CASES_OK + CASES_FAILED))"
+  } >> "$META"
+}
+
 cleanup() {
   if [ -n "$SERVER_PID" ]; then
     kill "$SERVER_PID" 2>/dev/null
@@ -107,12 +192,19 @@ cleanup() {
   fi
   rm -rf "$RUN_DIR"
 }
-trap cleanup EXIT INT TERM
+on_signal() {
+  # 收到 TERM/INT 后必须退出：只 trap 不 exit 会让脚本带着已删除的
+  # RUN_DIR 继续跑，把余下案例全部写成 “server 未就绪” 的假 ERROR。
+  cleanup
+  exit 130
+}
+trap cleanup EXIT
+trap on_signal INT TERM
 
 # 上次异常退出可能留下共享内存段（正常 SIGTERM 会自己清理）
 rm -f /dev/shm/lcz_shm_matrix_* 2>/dev/null
 
-if ! echo "path,mode,payload,threads,ring,workers,rep,wall_ms,ok,fail,qps,p50_us,p99_us,p999_us,alloc_per_req,wr_frames,wr_bytes,rd_frames,rd_bytes,pad_frames,pad_bytes,tail_skips,heap_frames,heap_bytes,fallbacks,notify_errors,user_ms,sys_ms,srv_user_ms,srv_sys_ms,srv_alloc,srv_wr_frames,srv_wr_bytes,srv_rd_frames,srv_rd_bytes,srv_pad_frames,srv_pad_bytes,srv_tail_skips,srv_heap_frames,srv_heap_bytes,srv_fallbacks,srv_notify_errors" > "$OUT"; then
+if ! echo "path,mode,payload,threads,ring,workers,rep,wall_ms,ok,fail,send_fail,resp_timeout,qps,p50_us,p99_us,p999_us,alloc_per_req,wr_frames,wr_bytes,rd_frames,rd_bytes,pad_frames,pad_bytes,tail_skips,heap_frames,heap_bytes,fallbacks,notify_errors,user_ms,sys_ms,srv_user_ms,srv_sys_ms,srv_alloc,srv_wr_frames,srv_wr_bytes,srv_rd_frames,srv_rd_bytes,srv_pad_frames,srv_pad_bytes,srv_tail_skips,srv_heap_frames,srv_heap_bytes,srv_fallbacks,srv_notify_errors" > "$OUT"; then
   echo "[matrix] 无法写入 CSV: $OUT" >&2
   exit 1
 fi
@@ -226,12 +318,12 @@ run_case() {
   line=${line#CSV,}
   # 客户端行自带 path,mode,payload,threads（单独运行时可读）；脚本列里已有，去掉重复
   line=${line#"$path,$mode,$payload,$threads,"}
-  # 去掉重复列后应为 21 个字段；字段数不符说明客户端 CSV 契约被改坏，不能静默写入
+  # 去掉重复列后应为 23 个字段；字段数不符说明客户端 CSV 契约被改坏，不能静默写入
   local fields=()
   IFS=',' read -r -a fields <<< "$line"
-  if [ "${#fields[@]}" -ne 21 ]; then
+  if [ "${#fields[@]}" -ne 23 ]; then
     record_error "$path" "$mode" "$payload" "$threads" "$ring" "$rep" \
-      "CSV 字段数 ${#fields[@]}，期望 21"
+      "CSV 字段数 ${#fields[@]}，期望 23"
     return 1
   fi
 
@@ -277,8 +369,10 @@ run_case_counted() {
 }
 
 echo "[matrix] 输出: $OUT" >&2
+echo "[matrix] 元数据: $META" >&2
 echo "[matrix] reps=$REPS warmup=${WARMUP}s duration=${DURATION}s workers=$WORKERS" >&2
 echo "[matrix] server_cpus=${SERVER_CPUS:-none} client_cpus=${CLIENT_CPUS:-none} latency_sample=${LCZ_MATRIX_LATENCY_SAMPLE:-8}" >&2
+write_meta_start
 
 # 1) 主矩阵：四条路径 × payload × 线程数（8MB 环）
 for rep in $(seq 1 "$REPS"); do
@@ -315,7 +409,9 @@ ERROR_ROWS=$(grep -c ',ERROR$' "$OUT" 2>/dev/null || true)
 ERROR_ROWS=${ERROR_ROWS:-0}
 echo "[matrix] 完成: $OUT（成功 $CASES_OK / $TOTAL 案例，ERROR 行 $ERROR_ROWS）" >&2
 if [ "$CASES_FAILED" -ne 0 ] || [ "$ERROR_ROWS" -ne 0 ]; then
+  finalize_meta FAIL
   echo "[matrix] FAIL: $CASES_FAILED / $TOTAL 案例失败" >&2
   exit 1
 fi
+finalize_meta PASS
 echo "[matrix] PASS: $TOTAL / $TOTAL 案例成功" >&2
