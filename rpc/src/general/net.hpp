@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -195,7 +197,7 @@ namespace lcz_rpc
          // 将消息序列化后通过底层 Connection 发送
           virtual bool send(const BaseMessage::ptr &msg)override
           {
-            if (!_connection->Connected()) return false;
+            if (!_open.load(std::memory_order_acquire)) return false;
             std::string data=_protocol->serialize(msg);
             _connection->Send(data.data(), data.size());
             return true;
@@ -208,7 +210,13 @@ namespace lcz_rpc
           // 检查底层连接是否仍然有效
           virtual bool connected()override
           {
-            return _connection->Connected();
+            return _open.load(std::memory_order_acquire);
+          }
+          // 由 server/client 的关闭回调置位：连接关闭后不再让用户线程去读
+          // 底层 Connection::Connected()（它读的是 loop 线程独占的非原子状态）
+          void markClosed()
+          {
+            _open.store(false, std::memory_order_release);
           }
           // 检查底层连接是否仍然有效
           virtual std::string peerAddress()const override
@@ -221,6 +229,7 @@ namespace lcz_rpc
             return _connection->GetLoop();
           }
          private:
+         std::atomic<bool> _open{true};
          PtrConnection _connection;
          BaseProtocol::ptr _protocol;
 
@@ -286,6 +295,8 @@ namespace lcz_rpc
                      }
                      muduo_conn=it->second;
                      _connections.erase(it);
+                     if (auto *mc = dynamic_cast<MuduoConnection *>(muduo_conn.get()))
+                         mc->markClosed();
                      if(_cb_close)_cb_close(muduo_conn);
                   }
             }
@@ -349,6 +360,14 @@ namespace lcz_rpc
       // 客户端类：基于 TcpClient 的 BaseClient 实现，支持同步 connect/shutdown
       class MuduoClient :public BaseClient
       {
+          // 关闭完成信号：由 loop 线程在 TcpClient 内部清理完成之后置位。
+          // 用 shared_ptr 持有，晚到的通知任务不会碰已析构的 MuduoClient。
+          struct ClosedSignal
+          {
+              std::mutex mutex;
+              std::condition_variable cv;
+              bool closed = false;
+          };
          public:
             using ptr = std::shared_ptr<MuduoClient>;
 
@@ -357,6 +376,9 @@ namespace lcz_rpc
             ,_baceloop(_loopthread.startLoop())
             ,_downlatch(new CountDownLatch(1))
             ,_client(_baceloop,resolveHost(sip,sport),"MuduoClient"){}
+            // 析构前关闭连接：MuduoClient 的 _connection 比 _loopthread 先析构，
+            // 不先停掉连接会让 loop 线程继续访问正在销毁的成员
+            ~MuduoClient() { shutdown(); }
           private:
             // InetAddress(sip,sport) 不支持 DNS，手工解析 hostname
             static InetAddress resolveHost(const std::string& host, uint16_t port) {
@@ -379,11 +401,39 @@ namespace lcz_rpc
               if(conn->Connected())
               {
                  LCZ_DEBUG("连接建立");
-                 _connection = ConnectionFactory::create(conn, _protocol);
+                 auto muduo_conn = ConnectionFactory::create(conn, _protocol);
+                 {
+                   std::unique_lock<std::mutex> lock(_conn_mutex);
+                   _connection = muduo_conn;
+                 }
+                 {
+                   // 重连后要重新等待下一次关闭
+                   std::unique_lock<std::mutex> lock(_closed->mutex);
+                   _closed->closed = false;
+                 }
+                 _ever_connected.store(true, std::memory_order_release);
                  _downlatch->countDown();
               }
               else{
-                LCZ_DEBUG("连接断开");_connection.reset();
+                LCZ_DEBUG("连接断开");
+                BaseConnection::ptr muduo_conn;
+                {
+                  std::unique_lock<std::mutex> lock(_conn_mutex);
+                  muduo_conn = _connection;
+                  _connection.reset();
+                }
+                if (auto *mc = dynamic_cast<MuduoConnection *>(muduo_conn.get()))
+                    mc->markClosed();
+                // TasksInLoop 是排队而不是同步执行：当前回调返回后，
+                // Connection::ReleaseInLoop 里的 TcpClient::removeConnection 先跑完，
+                // 再置位关闭信号，shutdown() 返回时 dlmuduo 已不再访问 TcpClient
+                auto closed = _closed;
+                if (_baceloop)
+                  _baceloop->TasksInLoop([closed]() {
+                    std::unique_lock<std::mutex> lock(closed->mutex);
+                    closed->closed = true;
+                    closed->cv.notify_all();
+                  });
               }
            }
            // 从 Buffer 解析消息并调用 _cb_message 派发
@@ -406,7 +456,12 @@ namespace lcz_rpc
                 BaseMessage::ptr msg;
                 bool ret=_protocol->onMessage(bace_buf,msg);
                 if(!ret){conn->Shutdown();LCZ_ERROR("处理消息失败");return;}
-                if(_cb_message) _cb_message(_connection,msg);
+                BaseConnection::ptr muduo_conn;
+                {
+                  std::unique_lock<std::mutex> lock(_conn_mutex);
+                  muduo_conn = _connection;
+                }
+                if(_cb_message) _cb_message(muduo_conn,msg);
              }
            }
            // 连接服务器并阻塞等待连接建立（支持断线重连）
@@ -420,34 +475,64 @@ namespace lcz_rpc
                _downlatch->wait();
                LCZ_DEBUG("连接服务器成功！");
             }
-             // 断开与服务器的连接
+             // 断开与服务器的连接；等到 loop 线程完成连接清理再返回
              virtual void shutdown() override
              {
                _client.disconnect();
-               std::this_thread::sleep_for(std::chrono::milliseconds(200)); // 等事件循环处理完 Channel 移除再析构
+               if (!_ever_connected.load(std::memory_order_acquire))
+               {
+                   // 没建立过连接就没有关闭回调可等；保留有界等待，
+                   // 让 loop 先处理掉 disconnect 投递的任务再析构
+                   std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                   return;
+               }
+               auto closed = _closed;
+               std::unique_lock<std::mutex> lock(closed->mutex);
+               if (!closed->cv.wait_until(lock,
+                                          std::chrono::system_clock::now() + std::chrono::seconds(3),
+                                          [&closed]() { return closed->closed; }))
+               {
+                   LCZ_WARN("等待连接关闭超时，继续析构");
+               }
              }
            // 通过已建立的连接发送消息，失败返回 false
            virtual bool send(const BaseMessage::ptr& msg) override
            {
-               if (!_connection) {LCZ_ERROR("连接对象为空"); return false;}
-               if (!_connection->connected()) {LCZ_ERROR("底层连接已断开");return false;}
-               _connection->send(msg);
+               BaseConnection::ptr conn;
+               {
+                   std::unique_lock<std::mutex> lock(_conn_mutex);
+                   conn = _connection;
+               }
+               if (!conn) {LCZ_ERROR("连接对象为空"); return false;}
+               if (!conn->connected()) {LCZ_ERROR("底层连接已断开");return false;}
+               conn->send(msg);
                return true;
 
            }
              // 获取封装后的连接对象
              virtual BaseConnection::ptr connection()  override
              {
+               std::unique_lock<std::mutex> lock(_conn_mutex);
                if(_connection.get()==nullptr){LCZ_ERROR("连接不存在");return nullptr;}
                return _connection;
              }
              // 检查是否已连接且连接有效
              virtual bool connected()  override
              {
-               return _connection && _connection->connected();
+               BaseConnection::ptr conn;
+               {
+                   std::unique_lock<std::mutex> lock(_conn_mutex);
+                   conn = _connection;
+               }
+               return conn && conn->connected();
              }
         private:
            const size_t _maxdatalen=1024*1024*10;   // 10MB，单消息最大长度，防止恶意或异常大包撑爆内存
+           // 关闭信号/互斥量必须比 _loopthread 先声明（后析构），
+           // loop 线程的关闭回调仍会用到它们
+           std::shared_ptr<ClosedSignal> _closed = std::make_shared<ClosedSignal>();
+           std::mutex _conn_mutex;
+           std::atomic<bool> _ever_connected{false};
            BaseProtocol::ptr _protocol;
            EventLoopThread _loopthread;
            EventLoop* _baceloop;

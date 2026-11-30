@@ -24,6 +24,9 @@
 #   test_shm_zero_copy_path.cc  零拷贝路径通道级验收：0 拷贝指针证明、坏 FlatBuffer、
 #                               大载荷、Flat/Proto 回绕、fork+exec 独立进程、服务端退出
 #   shm_zc_fork_exec_helper.cc  fork+exec 用例的辅助进程（独立地址空间）
+#   test_tcp_integration.cc     真实 TCP 链路：LV 定帧、乱序 rid、超时/迟到响应、
+#                               服务端进程被杀、非法帧、断连重连、共享 client 并发
+#   tcp_fault_server_helper.cc  TCP 用例的辅助服务端进程（被 SIGKILL）
 #   test_metrics.cc             Prometheus 指标内存模型（Counter/Gauge/Histogram/导出格式）
 #   test_metrics_server.cc      /metrics HTTP 端点起停 + process_* 采集
 #   test_memory_circuit_store.cc  熔断状态内存存储 save/load/remove
@@ -69,6 +72,7 @@ add_executable(lcz_rpc_unit_tests
   test_requestor.cc
   test_backoff.cc
   test_topic.cc
+  test_tcp_integration.cc
 )
 
 # shm_zc_adaptor / zc 直接写 / 零拷贝路径验收依赖本地安装的 FlatBuffers（含生成头
@@ -91,6 +95,15 @@ if(TARGET lcz_flatbuf)
 endif()
 
 target_include_directories(lcz_rpc_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+# TCP「服务端进程异常退出」用例的辅助服务端：子进程 fork+exec 它，父进程 SIGKILL。
+add_executable(lcz_tcp_fault_server_helper tcp_fault_server_helper.cc)
+target_link_libraries(lcz_tcp_fault_server_helper PRIVATE lcz_rpc)
+set_target_properties(lcz_tcp_fault_server_helper PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_dependencies(lcz_rpc_unit_tests lcz_tcp_fault_server_helper)
+target_compile_definitions(lcz_rpc_unit_tests PRIVATE
+    LCZ_TCP_FAULT_HELPER="$<TARGET_FILE:lcz_tcp_fault_server_helper>")
 
 target_link_libraries(lcz_rpc_unit_tests
   PRIVATE

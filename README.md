@@ -135,7 +135,7 @@ lyqtRpc/
 │   │   ├── client/           # RpcClient, ClientDiscover, CircuitBreaker, ShmClient
 │   │   ├── server/           # RpcServer, Registry, LeaderElection, ShmServer
 │   │   └── general/          # ShmChannel, LVProtocol, MessageFactory, Serializer, Logger
-│   ├── tests/                # 293 GTest cases
+│   ├── tests/                # 303 GTest cases
 │   ├── example/              # Examples + benchmarks
 │   ├── proto/                # Protobuf definitions
 │   └── muduo/                # dlmuduo network lib (Git submodule)
@@ -201,6 +201,6 @@ First build downloads and compiles all deps (protobuf / curl / jsoncpp / flatbuf
 - etcd heartbeat re-registers on every keepalive failure (lease TTL too short), write amplification under load
 - SHM zero-copy covers both directions for Protobuf and FlatBuffers on the fast path: FlatBuffers builds directly into the ring when the encoded frame fits the remaining contiguous space, otherwise it falls back to a heap builder plus one body copy (`LCZ_SHM_DISABLE_DIRECT_WRITE=1` forces the fallback); JSON SHM frames copy on both ends; a Protobuf write falls back to one string copy when the frame does not fit the contiguous ring tail. On the client a Flat response skips the `RpcResponse`/JSON bridge only when `setFlatResponseHandler()` is set, and the handler view is valid only during the callback (copy anything retained)
 - No auth / encryption; no streaming RPC; Topic has no persistence
-- Unit tests cover core modules, circuit breaker, registry, load balancing, retry/backoff, topic, and the SHM adaptor; the full TCP network layer is still untested
+- Unit tests cover core modules, circuit breaker, registry, load balancing, retry/backoff, topic, the SHM adaptor, and a real-TCP integration layer: framing (sticky/split/half frames), out-of-order response IDs, timeouts and late responses, a server process killed mid-call, invalid and oversized frames, no auto-reconnect after disconnect, and concurrent send/shutdown on a shared client. Still untested: registry and gateway over real TCP, negative-length frames (they wait forever by design), and complete frames of 10MB or more (the 10MB cap only fires on incomplete frames, so such a frame is closed mid-stream)
 
 
