@@ -325,7 +325,20 @@ namespace lcz_rpc
                 }
             }
 
-            // 5. 空间不足：在预算内等待消费者腾出空间（有界背压）
+            // 5. 空环但帧在 w 处放不下（只可能是尾部连续空间不足）：跳过回绕后
+            //    能用的是 r 之前的空间，而 r == w 意味着消费者没有数据可读，
+            //    等待永远不会结束。此时数据区没有未读帧，两个索引直接归零，
+            //    从 buffer 头重新开始。帧不大于环时，归零后必然放得下。
+            if (w == r)
+            {
+                LCZ_DEBUG("reserve: empty ring, frame does not fit at offset %lu, "
+                          "reset indices", w % ds);
+                ch.write_idx.store(0, std::memory_order_relaxed);
+                ch.read_idx.store(0, std::memory_order_release);
+                continue;
+            }
+
+            // 6. 空间不足：在预算内等待消费者腾出空间（有界背压）
             if (wait_ms <= 0)
             {
                 LCZ_DEBUG("reserve failed: ring full, wait_ms=0");

@@ -135,7 +135,7 @@ lyqtRpc/
 │   │   ├── client/           # RpcClient, ClientDiscover, 熔断器, ShmClient 系列
 │   │   ├── server/           # RpcServer, Registry, 选举, ShmServer 系列
 │   │   └── general/          # ShmChannel, LVProtocol, 消息工厂, 序列化器, 日志
-│   ├── tests/                # 304 个 GTest 单测
+│   ├── tests/                # 306 个 GTest 单测
 │   ├── example/              # 示例 + 压测
 │   ├── proto/                # protobuf 定义
 │   └── muduo/                # dlmuduo 网络库（Git 子模块）
@@ -201,6 +201,6 @@ cmake --build build-vcpkg -j$(nproc)
 - etcd 心跳每次 keepalive 失败后重新注册（Lease TTL 偏短），高频场景有写放大
 - SHM 零拷贝的快速路径双向覆盖 Protobuf 与 FlatBuffers：FlatBuffers 在编码结果放得进 ring 剩余连续空间时直接构建，否则回退到堆构建 + 一次 body 拷贝（`LCZ_SHM_DISABLE_DIRECT_WRITE=1` 强制回退）；JSON 帧两端都拷贝；Protobuf 帧跨 ring 尾部时写端回退一次 string 拷贝。客户端只有设置 `setFlatResponseHandler()` 后 Flat 响应才跳过 `RpcResponse`/JSON 桥接，且回调拿到的视图只在回调期间有效（要保留必须拷贝）
 - 无鉴权/加密、无流式 RPC、Topic 无持久化
-- 单测已覆盖核心模块、熔断器、注册中心、负载均衡、重试/退避、Topic、SHM 适配层、SHM 并发契约（同一通道多线程写、共享 client 多线程 `send()`/`send_flat()`、Flat 直写与堆回退、响应方向快路径）与真实 TCP 链路：粘包/拆包/半包、乱序响应 ID、超时与迟到响应、服务端进程被中途杀死、非法帧与超长帧、断连不自动重连、共享 client 并发发送与关闭。尚未覆盖：注册中心与网关的真实 TCP、负长度帧（按设计永久等待）、≥10MB 的完整帧（10MB 上限只对不完整帧生效，这种帧在流式到达途中就会被关闭）
+- 单测已覆盖核心模块、熔断器、注册中心、负载均衡、重试/退避、Topic、SHM 适配层、SHM 并发契约（同一通道多线程写、共享 client 多线程 `send()`/`send_flat()`、Flat 直写与堆回退（含同一环内两条路径并发混合）、响应方向快路径）与真实 TCP 链路：粘包/拆包/半包、乱序响应 ID、超时与迟到响应、服务端进程被中途杀死、非法帧与超长帧、断连不自动重连、共享 client 并发发送与关闭。尚未覆盖：注册中心与网关的真实 TCP、负长度帧（按设计永久等待）、≥10MB 的完整帧（10MB 上限只对不完整帧生效，这种帧在流式到达途中就会被关闭）
 
 
