@@ -13,7 +13,15 @@
 //      响应环，单消费者校验不丢帧、不撕裂、同一写者保序。
 //   6. 关闭 flat 直写（LCZ_SHM_DISABLE_DIRECT_WRITE=1）后的堆 builder 回退
 //      路径：并发 send_flat 同样不丢帧、不错配、同一发送者保序。
+//   7. 响应方向的 FlatBuffers 直写快路径：N 个线程各自构造 FlatResponseWriter
+//      并发写同一个响应环（响应直接构建在 ring 预留区、prefix 写成 PAD 帧），
+//      单消费者解析 fb::RpcResponse 校验不丢帧、不重复、不撕裂、id 与 body
+//      一致、同一写者保序。
 // 说明：写方向靠通道内的方向写锁串行化，跨进程仍是 SPSC；读方向仍是单消费者。
+//       ShmServerZc 的每条 client 连接轮询绑定一个 worker，并独占自己的响应环，
+//       所以服务器线程模型里同一响应环只有一个写者；响应方向的多生产者是通道
+//       API 的合法用法（handler 自己起线程回复），由 5（原始帧）和 7（直写快
+//       路径）覆盖。
 // 多线程用例应同时在 TSan 构建下跑（build-tsan），跨进程内存序见 test_shm_memory_order.cc。
 
 #include <gtest/gtest.h>
@@ -418,6 +426,7 @@ TEST(ShmConcurrencyTest, FlatSharedClientMultiThreadSendReceivesAllResponses)
     // 单 worker 服务端按 ring 中帧顺序回包，响应路径也是单消费者。
     std::map<int, int> last_seq;
     std::atomic<int> out_of_order{0};
+    std::atomic<int> duplicates{0};
 
     lcz_rpc::ShmClientZc client(path);
     client.setFlatResponseHandler([&](const lcz_rpc::fb::RpcResponse &resp)
@@ -440,7 +449,8 @@ TEST(ShmConcurrencyTest, FlatSharedClientMultiThreadSendReceivesAllResponses)
             if (it != last_seq.end() && seq <= it->second)
                 out_of_order.fetch_add(1, std::memory_order_relaxed);
             last_seq[tid] = seq;
-            received.emplace(id, std::move(params));
+            if (!received.emplace(id, std::move(params)).second)
+                duplicates.fetch_add(1, std::memory_order_relaxed);
         }
         cv.notify_all(); });
 
@@ -503,6 +513,7 @@ TEST(ShmConcurrencyTest, FlatSharedClientMultiThreadSendReceivesAllResponses)
     EXPECT_EQ(send_failures.load(), 0);
     EXPECT_EQ(bad_echo.load(), 0) << "flat response id/body mismatch";
     EXPECT_EQ(out_of_order.load(), 0) << "flat responses of one sender arrived out of order";
+    EXPECT_EQ(duplicates.load(), 0) << "duplicate flat responses";
     EXPECT_EQ(mismatched, 0) << "flat response params missing or torn";
     EXPECT_EQ(static_cast<int>(received.size()), kTotal) << "flat responses missing";
 
@@ -541,6 +552,7 @@ TEST(ShmConcurrencyTest, FlatSharedClientSmallRingWrapsUnderConcurrency)
     std::atomic<int> bad_echo{0};
     std::map<int, int> last_seq;
     std::atomic<int> out_of_order{0};
+    std::atomic<int> duplicates{0};
 
     lcz_rpc::ShmClientZc client(path);
     client.setFlatResponseHandler([&](const lcz_rpc::fb::RpcResponse &resp)
@@ -562,7 +574,8 @@ TEST(ShmConcurrencyTest, FlatSharedClientSmallRingWrapsUnderConcurrency)
             if (it != last_seq.end() && seq <= it->second)
                 out_of_order.fetch_add(1, std::memory_order_relaxed);
             last_seq[tid] = seq;
-            received.emplace(id, std::move(params));
+            if (!received.emplace(id, std::move(params)).second)
+                duplicates.fetch_add(1, std::memory_order_relaxed);
         }
         cv.notify_all(); });
 
@@ -634,6 +647,7 @@ TEST(ShmConcurrencyTest, FlatSharedClientSmallRingWrapsUnderConcurrency)
     EXPECT_EQ(send_failures.load(), 0);
     EXPECT_EQ(bad_echo.load(), 0) << "flat response id/rcode malformed";
     EXPECT_EQ(out_of_order.load(), 0) << "wrapped-ring responses of one sender out of order";
+    EXPECT_EQ(duplicates.load(), 0) << "duplicate wrapped-ring responses";
     EXPECT_EQ(mismatched, 0) << "wrapped-ring response params missing or torn";
     EXPECT_EQ(static_cast<int>(received.size()), kTotal) << "flat responses missing";
 
@@ -673,6 +687,7 @@ TEST(ShmConcurrencyTest, FlatSharedClientHeapFallbackUnderConcurrency)
     std::atomic<int> bad_echo{0};
     std::map<int, int> last_seq;
     std::atomic<int> out_of_order{0};
+    std::atomic<int> duplicates{0};
 
     lcz_rpc::ShmClientZc client(path);
     client.setFlatResponseHandler([&](const lcz_rpc::fb::RpcResponse &resp)
@@ -695,7 +710,8 @@ TEST(ShmConcurrencyTest, FlatSharedClientHeapFallbackUnderConcurrency)
             if (it != last_seq.end() && seq <= it->second)
                 out_of_order.fetch_add(1, std::memory_order_relaxed);
             last_seq[tid] = seq;
-            received.emplace(id, std::move(params));
+            if (!received.emplace(id, std::move(params)).second)
+                duplicates.fetch_add(1, std::memory_order_relaxed);
         }
         cv.notify_all(); });
 
@@ -768,6 +784,7 @@ TEST(ShmConcurrencyTest, FlatSharedClientHeapFallbackUnderConcurrency)
     EXPECT_EQ(send_failures.load(), 0);
     EXPECT_EQ(bad_echo.load(), 0) << "heap-fallback response id/body mismatch";
     EXPECT_EQ(out_of_order.load(), 0) << "heap-fallback responses of one sender out of order";
+    EXPECT_EQ(duplicates.load(), 0) << "duplicate heap-fallback responses";
     EXPECT_EQ(mismatched, 0) << "heap-fallback response params missing or torn";
     EXPECT_EQ(static_cast<int>(received.size()), kTotal) << "heap-fallback responses missing";
 
@@ -775,4 +792,116 @@ TEST(ShmConcurrencyTest, FlatSharedClientHeapFallbackUnderConcurrency)
     server.stop();
     server_thread.join();
     unlink(path.c_str());
+}
+
+// 7. 响应方向的直写快路径：N 个线程各自构造 FlatResponseWriter，并发写同一个
+//    响应环。每条响应都在 reserve_response 的预留区里直接构建，反向构建留下的
+//    prefix 空隙由 commit_at 写成 PAD 帧；单消费者解析 fb::RpcResponse 校验。
+//    64KB 环 + 1KB 混合帧：帧在环上反复回绕，预留区远大于在途帧（8 个写者各 1
+//    帧），正常流量都走直写分支；环满/等待超时导致预留失败时实现会回退堆
+//    builder，帧同样不发布半帧，重试安全。
+TEST(ShmConcurrencyTest, ConcurrentFlatResponseWritersKeepFastPathIntact)
+{
+    const std::string name = shm_name("resp_flat_direct");
+    shm_unlink(name.c_str());
+
+    ShmChannel ch;
+    ASSERT_TRUE(ch.create(name, 64 * 1024, 64 * 1024));
+
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 100;
+    constexpr int kTotal = kThreads * kPerThread;
+
+    const auto producer_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    std::atomic<int> write_failures{0};
+    std::vector<std::thread> producers;
+    producers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t)
+    {
+        producers.emplace_back([&ch, &write_failures, producer_deadline, t]
+                               {
+            for (int seq = 0; seq < kPerThread; ++seq)
+            {
+                const std::string body = make_sized_body(t, seq);
+                const std::string id = "t" + std::to_string(t) + "-" + std::to_string(seq);
+                bool sent = false;
+                while (!sent)
+                {
+                    // FlatResponseWriter::send() 只发一次：失败时帧未发布，
+                    // 用新的 writer 重试是安全的。
+                    lcz_rpc::FlatResponseWriter writer(ch, /*direct_write=*/true, 500);
+                    writer.set_id(id);
+                    writer.set_result(std::span<const uint8_t>(
+                        reinterpret_cast<const uint8_t *>(body.data()), body.size()));
+                    sent = writer.send();
+                    if (!sent && std::chrono::steady_clock::now() >= producer_deadline)
+                    {
+                        write_failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            } });
+    }
+
+    int corrupt = 0, duplicate = 0, out_of_order = 0;
+    std::set<std::pair<int, int>> seen;
+    std::vector<int> last_seq(kThreads, -1);
+
+    std::thread consumer([&]
+                         {
+        std::string body;
+        MsgType type;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+        while (static_cast<int>(seen.size()) < kTotal &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            if (!ch.read_response(body, type))
+            {
+                std::this_thread::yield();
+                continue;
+            }
+            if (type != MsgType::RSP_RPC_FLAT)
+            {
+                ++corrupt;
+                continue;
+            }
+            // read_response 已把 body 拷出 ring，按 FlatBuffer 校验后逐字段比对
+            lcz_rpc::ShmZcReader reader(std::span<const char>(body.data(), body.size()));
+            auto *resp = reader.as<lcz_rpc::fb::RpcResponse>();
+            if (!resp)
+            {
+                ++corrupt;
+                continue;
+            }
+            std::string result;
+            if (resp->result())
+                result.assign(resp->result()->begin(), resp->result()->end());
+            int tid = -1, seq = -1;
+            const std::string id = lcz_rpc::ShmZcReader::strval(resp->id());
+            if (!parse_id(id, tid, seq) ||
+                tid < 0 || tid >= kThreads || seq < 0 || seq >= kPerThread ||
+                result != make_sized_body(tid, seq))
+            {
+                ++corrupt;
+                continue;
+            }
+            if (seq <= last_seq[tid])
+                ++out_of_order;
+            last_seq[tid] = seq;
+            if (!seen.emplace(tid, seq).second)
+                ++duplicate;
+        } });
+
+    for (auto &p : producers)
+        p.join();
+    consumer.join();
+
+    EXPECT_EQ(write_failures.load(), 0) << "write_response failed before the producer deadline";
+    EXPECT_EQ(corrupt, 0) << "torn, malformed, or id/body-mismatched flat responses";
+    EXPECT_EQ(duplicate, 0) << "same (tid, seq) observed twice";
+    EXPECT_EQ(out_of_order, 0) << "flat responses of one writer arrived out of order";
+    EXPECT_EQ(static_cast<int>(seen.size()), kTotal) << "flat responses missing";
+
+    ch.destroy();
+    shm_unlink(name.c_str());
 }

@@ -18,7 +18,7 @@
 #   test_shm_channel.cc         ShmChannel 共享内存单进程闭环
 #   test_shm_memory_order.cc    SHM ring 内存序：同映射双线程（TSan）+ fork 跨进程往返
 #   test_shm_fault.cc           SHM 故障注入：创建者崩溃/半写/残留段/满环 BACKOFF/notify 丢失
-#   test_shm_concurrency.cc     SHM 多线程发送契约：同一通道并发写 + 单 client 多线程 send
+#   test_shm_concurrency.cc     SHM 多线程发送契约：同一通道并发写 + 单 client 多线程 send + flat 直写/回退与响应方向快路径
 #   test_shm_zc_adaptor.cc      zc 适配层：RingBufAllocator 分配/越界、FlatBuffers 上界、ShmZcReader
 #   test_shm_zc_direct.cc       zc 直接构建在 ring 内：请求/响应往返（含环尾 PAD）+ 堆回退
 #   test_shm_zero_copy_path.cc  零拷贝路径通道级验收：0 拷贝指针证明、坏 FlatBuffer、
