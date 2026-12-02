@@ -98,9 +98,9 @@ jobs:
         working-directory: rpc/build
         run: cmake --build . -j$(nproc)
 
-      # 防止 FlatBuffers 依赖缺失时静默少 26 个用例：tests/CMakeLists.txt 的
+      # 防止 FlatBuffers 依赖缺失时静默少 29 个用例：tests/CMakeLists.txt 的
       # if(TARGET lcz_flatbuf) 门控在找不到 flatc/头文件时只打 CMake WARNING，
-      # 三个 ZC 测试文件会直接消失而 CI 仍然全绿。这里确认生成头存在，且二进制
+      # 四个受门控的测试文件会直接消失而 CI 仍然全绿。这里确认生成头存在，且二进制
       # 里确有受门控的 suite。
       - name: Assert FlatBuffers-gated tests are built
         working-directory: rpc/build
@@ -110,7 +110,7 @@ jobs:
             exit 1
           fi
           ./bin/lcz_rpc_unit_tests --gtest_list_tests > /tmp/gtest_list.txt
-          for suite in ShmZcReaderTest ShmZcDirectTest ShmZeroCopyPathTest; do
+          for suite in ShmZcReaderTest ShmZcDirectTest ShmZeroCopyPathTest ShmSoakTest; do
             grep -q "^${suite}\." /tmp/gtest_list.txt || {
               echo "::error ::test suite ${suite} missing - FlatBuffers dependency not found?"
               exit 1
@@ -334,7 +334,7 @@ jobs:
             exit 1
           fi
           ./bin/lcz_rpc_unit_tests --gtest_list_tests > /tmp/gtest_list.txt
-          for suite in ShmZcReaderTest ShmZcDirectTest ShmZeroCopyPathTest; do
+          for suite in ShmZcReaderTest ShmZcDirectTest ShmZeroCopyPathTest ShmSoakTest; do
             grep -q "^${suite}\." /tmp/gtest_list.txt || {
               echo "::error ::test suite ${suite} missing - FlatBuffers dependency not found?"
               exit 1
@@ -416,7 +416,7 @@ jobs:
             exit 1
           fi
           ./bin/lcz_rpc_unit_tests --gtest_list_tests > /tmp/gtest_list.txt
-          for suite in ShmZcReaderTest ShmZcDirectTest ShmZeroCopyPathTest; do
+          for suite in ShmZcReaderTest ShmZcDirectTest ShmZeroCopyPathTest ShmSoakTest; do
             grep -q "^${suite}\." /tmp/gtest_list.txt || {
               echo "::error ::test suite ${suite} missing - FlatBuffers dependency not found?"
               exit 1

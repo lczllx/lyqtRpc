@@ -23,7 +23,10 @@
 #   test_shm_zc_direct.cc       zc 直接构建在 ring 内：请求/响应往返（含环尾 PAD）+ 堆回退
 #   test_shm_zero_copy_path.cc  零拷贝路径通道级验收：0 拷贝指针证明、坏 FlatBuffer、
 #                               大载荷、Flat/Proto 回绕、fork+exec 独立进程、服务端退出
+#   test_shm_soak.cc            SHM 长跑：持续收发 + 高频回绕、client 高频连接/断开、
+#                               server 高频重启/被杀；断言 fd/线程/段数长期稳定
 #   shm_zc_fork_exec_helper.cc  fork+exec 用例的辅助进程（独立地址空间）
+#   shm_soak_server_helper.cc   长跑 churn/restart 用例的常驻 SHM 服务端（被 SIGKILL）
 #   test_tcp_integration.cc     真实 TCP 链路：LV 定帧、乱序 rid、超时/迟到响应、
 #                               服务端进程被杀、非法帧、断连重连、共享 client 并发
 #   tcp_fault_server_helper.cc  TCP 用例的辅助服务端进程（被 SIGKILL）
@@ -81,7 +84,8 @@ if(TARGET lcz_flatbuf)
   target_sources(lcz_rpc_unit_tests PRIVATE
     test_shm_zc_adaptor.cc
     test_shm_zc_direct.cc
-    test_shm_zero_copy_path.cc)
+    test_shm_zero_copy_path.cc
+    test_shm_soak.cc)
   target_link_libraries(lcz_rpc_unit_tests PRIVATE lcz_flatbuf)
 
   # fork + exec 用例的辅助进程：exec 不继承父进程 mmap，helper 自己 open 段
@@ -92,6 +96,15 @@ if(TARGET lcz_flatbuf)
   add_dependencies(lcz_rpc_unit_tests lcz_shm_zc_fork_exec_helper)
   target_compile_definitions(lcz_rpc_unit_tests PRIVATE
       LCZ_ZC_FORK_EXEC_HELPER="$<TARGET_FILE:lcz_shm_zc_fork_exec_helper>")
+
+  # 长跑 churn / restart 用例的常驻服务端：测试进程 fork+exec，按轮 SIGKILL
+  add_executable(lcz_shm_soak_server_helper shm_soak_server_helper.cc)
+  target_link_libraries(lcz_shm_soak_server_helper PRIVATE lcz_rpc lcz_flatbuf)
+  set_target_properties(lcz_shm_soak_server_helper PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  add_dependencies(lcz_rpc_unit_tests lcz_shm_soak_server_helper)
+  target_compile_definitions(lcz_rpc_unit_tests PRIVATE
+      LCZ_SHM_SOAK_HELPER="$<TARGET_FILE:lcz_shm_soak_server_helper>")
 endif()
 
 target_include_directories(lcz_rpc_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
