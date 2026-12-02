@@ -183,19 +183,28 @@ Client 进程                           Server 进程
 ### SHM 零拷贝路径
 
 ```
-Client 进程                           Server 进程
-┌─────────────────────┐                  ┌─────────────────────┐
-│ SerializeToArray()  │ ① 直写           │ ParseFromArray()    │ ③ 就地解析
-│   ↓                 │                  │   ↑                 │
-│ req_write_ptr() ────┼──→ ring buffer ←── read_request_view() │
-│   (返回 body 地址)  │  mmap 共享       │ (返回视图并 pin 帧) │
-│   ↓                 │                  │   ↑                 │
-│ req_commit() ───────┼──→ write_idx.store(release)            │
-│ notify_req()        │ eventfd          │ epoll_wait()        │ ② 内核通知
-└─────────────────────┘                  └─────────────────────┘
+Client 进程                               Server 进程
+┌──────────────────────────────┐          ┌──────────────────────────────┐
+│ reserve_request(body_cap, ms)│ ① 预留   │ try_read_request_view()      │ ③ 取视图
+│   └→ WriteReservation        │          │   └→ FrameLease（pin 住帧）  │
+│ WriteReservation::body()     │ 直写入   │ ShmZcReader / ParseFromArray │ 就地解析
+│   └→ SerializeToArray() /    │ mmap 共享│   ↓                          │
+│      FlatBufferBuilder       │          │ release() / 析构 → 解 pin    │ ④ 归还空间
+│ commit_at(prefix, len, type) │ 发布     │                              │
+│   失败或放弃时 abort()       │          │ epoll_wait(eventfd)          │ ② 内核通知
+│   └→ notify_req()（内部）    │ eventfd  │                              │
+└──────────────────────────────┘          └──────────────────────────────┘
 ```
 
-body 在 ring 中零拷贝：写端 Protobuf `SerializeToArray` 与 FlatBuffers builder 都直接在 ring 内构建（`RingBufAllocator` + `commit_at`），读端就地解析/映射（字段按需拷入消息对象），系统调用 0 次（仅 eventfd 通知）。
+写端是一个 **Reserve → Write → Commit/Abort** 的预留事务：
+
+- `reserve_request()` / `reserve_response()` 先取该方向的写锁，再在 ring 内切出一段连续空间，返回 move-only 的 `WriteReservation`；`body()` 指向可直接写入的区间，锁随预留对象一起持有，直到提交或撤回。
+- 写完调用 `commit_at(prefix_len, body_len, msg_type)`（`commit()` 即 `prefix_len = 0`）：先校验 `write_idx` 仍等于预留时的起点、`prefix_len` 为 0 或 ≥8；需要时把前缀空隙写成 PAD 帧，然后一次性 release-store `write_idx` 并通知一次 eventfd。校验失败（预留期间写索引被移动、长度非法）表示预留已作废，不能再发布。
+- 失败或主动放弃时调用 `abort()`（预留对象的析构也会调用）：不写帧头、不推进 `write_idx`、不发通知，预留空间原样回收。
+
+读端是 **Acquire → Pin → Release**：`try_read_request_view()` / `try_read_response_view()` 返回 move-only 的 `FrameLease`，pin 住期间 `read_idx` 停在帧起点，该段空间不会被生产者复用；`FrameLease::release()` 或析构时 release-store `read_idx` 并解 pin。pin 期间再次获取返回空（单消费者）。PAD/skip 帧在读取时直接跳过并立即推进 `read_idx`，不产生 lease。
+
+body 在 ring 中零拷贝：写端 Protobuf `SerializeToArray` 与 FlatBuffers builder 都直接在预留区内构建（`RingBufAllocator` + `commit_at`），读端就地解析/映射（字段按需拷入消息对象），系统调用 0 次（仅 eventfd 通知）。
 
 FlatBuffers 直写在编码结果放得进 ring 剩余连续空间时走快速路径：预留区内先挑出 8 字节对齐的 arena 交给 builder，反向构建留下的前缀空隙写成 PAD 帧。放不下（或设了 `LCZ_SHM_DISABLE_DIRECT_WRITE=1`）时回退到 heap builder + 一次 body 拷贝，堆写路径同样用 PAD 帧把 body 起点对齐。JSON 路径两端都拷贝。帧跨 ring 尾部时，Protobuf 写端会先写 skip 帧再回绕，这一步回退为一次 string 拷贝。
 
@@ -204,15 +213,15 @@ FlatBuffers 直写在编码结果放得进 ring 剩余连续空间时走快速�
 - `send(msg)`：通用入口。请求侧把 `RpcRequest` 的 params 序列化成 JSON 写进 ring；响应侧一律构造 `RpcResponse` 消息对象——收到 Flat 帧时先经 `fb::RpcResponse → JSON → RpcResponse` 桥接，字段拷进对象。这条路径只保证传输层不拷 body，不保证端到端零拷贝。
 - `send_flat(id, method, trace_id, span_id, params)`：opt-in 快路径。`params` 是调用方自己编码好的 FlatBuffers 字节，原样写进 ring，不做 JSON 序列化；配合 `setFlatResponseHandler()`（须在 `connect()` 前设置），`RSP_RPC_FLAT` 直接映射成 `const fb::RpcResponse &` 交给回调，不构造 `RpcResponse`，也不反序列化 JSON。
 - 服务端同理：`setFlatHandler()`（须在 `start()` 前设置）把 `REQ_RPC_FLAT` 的请求视图直接交给业务，handler 必须同步消费并在返回前调用 `resp.send()`，否则服务端回 `INTERNAL_ERROR`；未设置时服务端仍把请求视图拆成 `RpcRequest`，并把 params 当 JSON 反序列化。
-- 视图只在回调期间有效：`fb::RpcResponse` / `fb::RpcRequest` 以及 `ShmZcReader::strview()` 返回的 `string_view` 都指向 ring 内的帧，由 `FrameLease` pin 住；回调返回即解 pin，ring 空间随之可被复用。要跨回调保留必须拷成 `std::string` 或自己的对象，不要保存指针，也不要另起线程异步消费。
-- 四条路径的实测数据、机器/编译器与复现命令见 [docs/benchmark/shm-matrix-2026-11.md](../benchmark/shm-matrix-2026-11.md)。
+- 视图只在回调期间有效：`fb::RpcResponse` / `fb::RpcRequest` 以及 `ShmZcReader::strview()` 返回的 `string_view` 都指向 ring 内的帧，由 `FrameLease` pin 住；lease 持有期间 `read_idx` 停在帧起点，这段空间不可被生产者复用。回调返回即 `release()`（或 lease 析构）——release-store `read_idx` 并解 pin，ring 空间随之可被复用。要跨回调保留必须拷成 `std::string` 或自己的对象，不要保存指针，也不要另起线程异步消费。
+- 四条路径的实测数据、机器/编译器与复现命令见 [docs/benchmark/shm-matrix.md](../benchmark/shm-matrix.md)。
 
 ### Ring Buffer 无锁 SPSC 实现
 
 使用 `std::atomic` 的 release/acquire 语义保证线程安全，无需 CAS：
 
 ```cpp
-// 生产者写入
+// 生产者发布（在 commit_at() 内、PAD 帧写完之后）
 ch.write_idx.store(w + frame_len, std::memory_order_release);
 
 // 消费者读取（配对的 acquire）
@@ -221,7 +230,7 @@ uint64_t w = ch.write_idx.load(std::memory_order_acquire);
 
 `write_idx` 和 `read_idx` 分别只有一个线程写入（SPSC），uint64 回绕自动正确。
 
-同一个 client 被本进程多线程共享时，`send` / `send_flat` 先取方向写锁（`_write_req_mtx` / `_write_resp_mtx`，从 `reserve_*` 持到 `commit`），所以 ring 的发布者仍只有一个；跨进程的读方向仍是单消费者，视图由 `FrameLease` pin 住，回调返回后释放。
+同一个 client 被本进程多线程共享时，`send` / `send_flat` 先取方向写锁（`_write_req_mtx` / `_write_resp_mtx`，从 `reserve_*` 一直持到 `commit_at` / `abort` 返回），所以 ring 的发布者仍只有一个；跨进程的读方向仍是单消费者，视图由 `FrameLease` pin 住，回调返回后释放。
 
 ---
 

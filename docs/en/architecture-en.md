@@ -141,19 +141,28 @@ Client Process                         Server Process
 ### SHM Zero-Copy Path
 
 ```
-Client Process                         Server Process
-┌─────────────────────┐                  ┌─────────────────────┐
-│ SerializeToArray()  │ ① direct         │ ParseFromArray()    │ ③ in-place parse
-│   ↓                 │                  │   ↑                 │
-│ req_write_ptr() ────┼──→ ring buffer ←── read_request_view() │
-│  (returns body ptr) │  mmap shared     │ (pinned body view)  │
-│   ↓                 │                  │   ↑                 │
-│ req_commit() ───────┼──→ write_idx.store(release)            │
-│ notify_req()        │  eventfd         │ epoll_wait()        │ ② kernel notify
-└─────────────────────┘                  └─────────────────────┘
+Client Process                            Server Process
+┌──────────────────────────────┐          ┌──────────────────────────────┐
+│ reserve_request(body_cap, ms)│ ① reserve│ try_read_request_view()      │ ③ acquire
+│   └→ WriteReservation        │          │   └→ FrameLease (pins frame) │
+│ WriteReservation::body()     │ direct   │ ShmZcReader / ParseFromArray │ in-place parse
+│   └→ SerializeToArray() /    │ write    │   ↓                          │
+│      FlatBufferBuilder       │          │ release() / dtor → unpin     │ ④ return space
+│ commit_at(prefix, len, type) │ publish  │                              │
+│   abort() on failure/abandon │          │ epoll_wait(eventfd)          │ ② kernel notify
+│   └→ notify_req() (internal) │ eventfd  │                              │
+└──────────────────────────────┘          └──────────────────────────────┘
 ```
 
-Zero body copies inside the ring: both Protobuf `SerializeToArray` and the FlatBuffers builder write in place (`RingBufAllocator` + `commit_at`), the reader maps/parses in place (field values are materialized into the message object), and there are 0 data syscalls (eventfd notification only).
+The writer is a **Reserve → Write → Commit/Abort** reservation transaction:
+
+- `reserve_request()` / `reserve_response()` take the per-direction write lock, carve a contiguous span out of the ring, and return a move-only `WriteReservation`. `body()` points at the span that can be written directly; the lock is held by the reservation object until it is committed or aborted.
+- Once the payload is written, `commit_at(prefix_len, body_len, msg_type)` (with `commit()` meaning `prefix_len = 0`) checks that `write_idx` still equals the reservation start point and that `prefix_len` is 0 or ≥8, emits the prefix gap as a PAD frame when needed, then release-stores `write_idx` once and notifies the eventfd once. A failed check (write index moved during the reservation, invalid length) means the reservation is void and must not be published.
+- On failure or explicit abandon, `abort()` (also invoked by the reservation's destructor) writes no frame header, does not advance `write_idx`, sends no notification, and returns the reserved space as-is.
+
+The read side is **Acquire → Pin → Release**: `try_read_request_view()` / `try_read_response_view()` return a move-only `FrameLease`. While pinned, `read_idx` stays at the frame start so the producer cannot reuse that span; `FrameLease::release()` or the destructor release-stores `read_idx` and unpins. Acquiring again while pinned returns nothing (single consumer). PAD/skip frames are stepped over on read and advance `read_idx` immediately without producing a lease.
+
+Zero body copies inside the ring: both Protobuf `SerializeToArray` and the FlatBuffers builder write in place inside the reservation (`RingBufAllocator` + `commit_at`), the reader maps/parses in place (field values are materialized into the message object), and there are 0 data syscalls (eventfd notification only).
 
 The FlatBuffers direct path is used when the encoded frame fits the remaining contiguous ring space: an 8-byte-aligned arena inside the reservation is handed to the builder, and the prefix gap left by its backward build is emitted as a PAD frame. When it does not fit (or `LCZ_SHM_DISABLE_DIRECT_WRITE=1` is set), it falls back to a heap builder plus one body copy; the heap path also uses a PAD frame to align the body start. JSON frames copy on both ends. When a Protobuf frame does not fit the contiguous ring tail, the writer emits a skip frame and wraps, falling back to one string copy.
 
@@ -162,15 +171,15 @@ The FlatBuffers direct path is used when the encoded frame fits the remaining co
 - `send(msg)` is the general entry point. On the request side the `RpcRequest` params are serialized to JSON and written into the ring; on the response side an `RpcResponse` object is always constructed — a Flat frame is first bridged through `fb::RpcResponse → JSON → RpcResponse`, with every field copied into the object. This path keeps the body copy out of the transport, but it is not end-to-end zero-copy.
 - `send_flat(id, method, trace_id, span_id, params)` is the opt-in fast path. `params` is caller-encoded FlatBuffers bytes written into the ring as-is, with no JSON serialization; together with `setFlatResponseHandler()` (must be set before `connect()`), an `RSP_RPC_FLAT` response is mapped directly to a `const fb::RpcResponse &` and handed to the callback, without building an `RpcResponse` or parsing JSON.
 - The server mirrors this: `setFlatHandler()` (must be set before `start()`) hands the `REQ_RPC_FLAT` request view to the handler, which must consume it synchronously and call `resp.send()` before returning; otherwise the server replies with `INTERNAL_ERROR`. Without a handler, the server still builds an `RpcRequest` from the view and deserializes the params as JSON.
-- Views are valid only during the callback: `fb::RpcResponse` / `fb::RpcRequest` and the `string_view`s returned by `ShmZcReader::strview()` point into the ring frame pinned by `FrameLease`. When the callback returns the lease is released and the ring space can be reused. Anything kept across callbacks must be copied into a `std::string` or your own object — do not store pointers, and do not hand the view to another thread.
-- Measured results for the four paths, the machine/toolchain, and the exact repro commands are in [docs/benchmark/shm-matrix-2026-11.md](../benchmark/shm-matrix-2026-11.md).
+- Views are valid only during the callback: `fb::RpcResponse` / `fb::RpcRequest` and the `string_view`s returned by `ShmZcReader::strview()` point into the ring frame pinned by `FrameLease`. While the lease is held, `read_idx` stays at the frame start and the producer cannot reuse that span. When the callback returns, `release()` (or the lease destructor) release-stores `read_idx` and unpins, and the ring space becomes reusable. Anything kept across callbacks must be copied into a `std::string` or your own object — do not store pointers, and do not hand the view to another thread.
+- Measured results for the four paths, the machine/toolchain, and the exact repro commands are in [docs/benchmark/shm-matrix.md](../benchmark/shm-matrix.md).
 
 ### Lock-Free SPSC Ring Buffer
 
 Thread safety via `std::atomic` release/acquire semantics, no CAS needed:
 
 ```cpp
-// Producer publishes
+// Producer publishes (inside commit_at(), after the PAD frame is written)
 ch.write_idx.store(w + frame_len, std::memory_order_release);
 
 // Consumer sees (paired acquire)
@@ -179,7 +188,7 @@ uint64_t w = ch.write_idx.load(std::memory_order_acquire);
 
 `write_idx` and `read_idx` are each written by a single thread (SPSC). uint64 wraparound is automatically correct.
 
-When one client is shared by several threads in the same process, `send` / `send_flat` take the per-direction write lock (`_write_req_mtx` / `_write_resp_mtx`, held from `reserve_*` to `commit`), so the ring still has a single publisher. The cross-process read side remains single-consumer; views are pinned by `FrameLease` and released after the callback returns.
+When one client is shared by several threads in the same process, `send` / `send_flat` take the per-direction write lock (`_write_req_mtx` / `_write_resp_mtx`, held from `reserve_*` until `commit_at` / `abort` returns), so the ring still has a single publisher. The cross-process read side remains single-consumer; views are pinned by `FrameLease` and released after the callback returns.
 
 ---
 

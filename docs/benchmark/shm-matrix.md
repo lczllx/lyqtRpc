@@ -1,12 +1,8 @@
-# P2 SHM 性能矩阵（2026-11-30，44 列版）
+# SHM 性能矩阵
 
-P2 阶段（SHM 四条路径对比）的实测记录。本版取代 2026-11-29 的 28 列版本：
-测量逻辑（服务端统计窗口、失败分类、延迟采样）都变了，数字不能混用。
-本版数据在独立克隆的干净工作区上测得：`a9e093d54ce8`（`main`），工作树无改动，
-侧车记录 `commit=a9e093d54ce8 branch=main`。
-旧版数据保留为 `shm-matrix-2026-11-legacy@2a1fc1e.csv`（28 列，`2a1fc1e58eb5`），
-仅用于追溯；本报告的结论只引用同目录的 `shm-matrix-2026-11.csv`（186 案例 × 44 列）
-与它的 `shm-matrix-2026-11.csv.meta.txt` 侧车。
+四条 SHM 路径（flat 直写 / flat 堆回退 / proto / JSON）的实测记录。测量在独立的干净
+工作区上进行：`a9e093d54ce8`（`main`），工作树无改动，子模块 `rpc/muduo @ dac8809cd557`。
+原始数据为同目录的 `shm-matrix-2026-11.csv`（186 案例 × 44 列）与它的 `.meta.txt` 侧车。
 
 ## 1. 结论摘要
 
@@ -27,17 +23,14 @@ P2 阶段（SHM 四条路径对比）的实测记录。本版取代 2026-11-29 �
   数据面。帧头、PAD 帧、eventfd 通知、回调解引用仍在；JSON 与 flat-heap 明确有拷贝；
   回调视图只在回调期间有效。
 
-以上数字对应 `a9e093d54ce8`。2026-12-01 在 `e49ec76c71ac` 上的复核见 §9：
-吞吐与延迟结论不变，仅 proto 服务端分配数由 14 变为 15。
+## 2. 测量版本与口径
 
-## 2. 版本对应与重跑原因
+### 2.1 被测代码
 
-### 2.1 本次数据对应的代码
-
-- 基线提交：`a9e093d54ce8`（`main`），在独立的干净 clone 上测量，`git status --short`
-  为空；CSV 侧车记录为 `commit=a9e093d54ce8 branch=main`，无 `-dirty`。
-- 子模块 `rpc/muduo`：`dac8809cd557`（`lczllx/dlmuduo`，URL 来自 `.gitmodules`）。
-- 参与测量的源码（已随 `389f5a2` 提交）与二进制：
+- 基线提交：`a9e093d54ce8`（`main`），在独立 clone 的干净工作区上测量，`git status --short`
+  为空；CSV 侧车记录 `commit=a9e093d54ce8 branch=main`，无 `-dirty`。
+- 子模块 `rpc/muduo`：`dac8809cd557`（`lczllx/dlmuduo`）。
+- 参与测量的源码与二进制：
 
 | 文件 | sha256 |
 |---|---|
@@ -47,69 +40,17 @@ P2 阶段（SHM 四条路径对比）的实测记录。本版取代 2026-11-29 �
 | `rpc/build-bench/bin/shm_benchmark_matrix_client` | `f6e7990e…` |
 | `rpc/build-bench/bin/shm_benchmark_matrix_server` | `05ee3088…` |
 
-本报告所在的提交只改 `docs/benchmark/`，不改 `rpc/`；因此在 `a9e093d54ce8` 或本提交上
-按 4.3 重编译，得到的是同一代码版本。测量改动只影响统计与测量控制，不改 SHM 数据路径（见 2.2）。
+### 2.2 测量口径
 
-2026-12-01 在后续提交 `e49ec76c71ac`（TCP 层集成测试与两处子模块 UAF 修复）上重跑了
-核心矩阵：吞吐与延迟结论不变，唯一的数字变化是 proto 服务端 `srv_alloc/req` 由 14 变为 15。
-验证范围、产物与逐格对照见 §9。
-
-### 2.2 数据路径没有变
-
-```bash
-git diff --numstat 2a1fc1e a9e093d -- rpc/src rpc/muduo rpc/include rpc/CMakeLists.txt
-# 输出为空：0 行改动
-```
-
-SHM 数据面（`rpc/src`）、dlmuduo 子模块、公共头文件与 CMake 配置在旧报告版本
-`2a1fc1e` 与本次基线 `a9e093d` 之间没有改动（`2458f33` 的并发测试、`389f5a2` 的
-测量改动、`a9e093d` 的文档都没有触碰这些路径）。编译参数也未变：Release、
-`-O3 -DNDEBUG`、`-DLCZ_SHM_PROFILE=ON`、g++ 11.4.0（见侧车与侧车记录的构建目录）。
-
-数据路径没变，意味着机制层面的结论（直写 body 不经过 memcpy、PAD 帧的来源、
-回调视图的生命周期）不随版本变化；受影响的是数字：proto 的吞吐被旧日志压低，
-服务端成本被预热膨胀。所以本报告更新数字与口径，不重写机制描述。
-
-### 2.3 为什么仍然必须重跑
-
-测量逻辑改了三处，都会改变可比性：
-
-1. **dlmuduo 日志在旧数据里吃掉了 proto 的吞吐**（`3254856`）。旧矩阵 server 只把
-   lcz logger 调到 ERROR，dlmuduo 的 root logger 仍是默认 DEBUG；proto 路径的
-   `LoopThread` 每次 `Poll()` 都打一行不带换行的日志（单案例约 20 MB）。旧报告
-   proto 4t 16B 的 114.7k QPS 是被日志格式化与写盘拖住的数字，本次为 225.8k。
-   因此旧报告里 “flat 比 proto 快 2.60×（16B）” 不成立，本次是 1.53×。
-2. **服务端统计的窗口**。旧版 server 在打印 “ready” 时取基线，而客户端随后还有
-   2 s 预热；计数覆盖 12 s，却按 10 s 的 `ok` 相除，服务端 CPU/分配约 1.16–1.19 倍膨胀。
-   本次每个发送线程在预热结束后发一个 `method="__measure_mark"` 的控制请求，
-   server 收到第一个后把 CPU/分配/传输计数基线移到该时刻。侧车里
-   `srv_heap_frames/ok`、`srv_alloc/ok` 等在可控项上落在 1.000/2.000/3.000/14.000
-   这类整数上，说明预热确实被排除（若含预热会是 1.2 倍左右的非整数）。
-   json 1MB 的 `srv_wr_frames/ok=1.0017` 来自每个案例 4 个 mark 响应分摊到约 2,400 个
-   `ok`（4/2,400 ≈ 0.0017）。
-3. **失败不再混为一类**。旧版把所有失败记为 `fail`；本次拆成 `send_fail`（发送返回
-   false）与 `resp_timeout`（5 s 未收到响应）。此外延迟改为全量采样
-   （`LCZ_MATRIX_LATENCY_SAMPLE=all`），不再每 8 个成功请求采 1 个。
-
-旧数据已归档，不删除；但凡是数字与旧报告不同的地方，以本报告为准。
-旧版脚本与二进制不在工作区保留，可用
-`git show 2a1fc1e:rpc/example/shm/run_shm_matrix.sh` 取回；旧 CSV 见
-`shm-matrix-2026-11-legacy@2a1fc1e.csv`（sha256 `a9e757fb…`）。
-
-### 2.4 干净工作区的产出流程
-
-本版数据不是“先改工作区、再就地测量”，而是：
-
-1. 测量改动先提交（`389f5a2`），使被测源码有确定的 commit。
-2. 独立 `git clone` 出干净目录（与 `origin/main` 同一提交），checkout `a9e093d54ce8`
-   （`main`），`git status --short` 为空。
-3. 初始化子模块 `rpc/muduo`（`dac8809cd557`；URL 由 `.gitmodules` 指向 `lczllx/dlmuduo`）。
-4. 按 4.3 的完整命令重新配置、编译（显式固定 `/usr/bin/protoc`，原因见 3）。
-5. 运行完整矩阵，CSV 与侧车由 `run_shm_matrix.sh` 直接生成。
-6. 核对侧车 `commit=a9e093d54ce8 branch=main`、行数/列数/ERROR/哈希（见 4.4、5）。
-
-因此别人 checkout `a9e093d54ce8` 或本报告所在提交，按 4.3 即可复现同一代码版本；
-表中数字随机器与负载波动，但测量口径与产物结构一致。
+- **日志关闭**：dlmuduo 的 root logger 默认 DEBUG，`LoopThread` 每次 `Poll()` 打一行；
+  proto 路径若不关闭会写出每案例约 20 MB 日志，吞吐被日志格式化与写盘拖住。
+  矩阵的 server 与 client 都把 dlmuduo root logger 设为 ERROR。
+- **服务端统计窗口**：每个发送线程在预热结束后发一个 `method="__measure_mark"` 的
+  控制请求，server 收到第一个后把 CPU/分配/传输计数基线移到该时刻，2 s 预热不计入。
+  侧车里 `srv_heap_frames/ok`、`srv_alloc/ok` 等在可控项上落在 1.000/2.000/3.000/14.000
+  这类整数上，说明预热确实被排除。
+- **失败分类与延迟采样**：`send_fail`（发送返回 false）与 `resp_timeout`（5 s 未收到
+  响应）分开记录；延迟为全量采样（`LCZ_MATRIX_LATENCY_SAMPLE=all`）。
 
 ## 3. 环境与构建
 
@@ -124,7 +65,7 @@ SHM 数据面（`rpc/src`）、dlmuduo 子模块、公共头文件与 CMake 配�
 | protoc | `/usr/bin/protoc`（libprotoc 3.12.4，与系统库版本一致；不能落到 `/usr/local/bin/protoc` 27.x） |
 | 构建 | `rpc/build-bench`：Release，`-O3 -DNDEBUG`，`LCZ_SHM_PROFILE=ON` |
 | 矩阵参数 | 3 轮，预热 2 s，测量 10 s，server 4 worker，主环 8 MB |
-| 延迟采样 | 全量（每线程容量上限默认 `1<<22`，本轮未触顶） |
+| 延迟采样 | 全量（每线程容量上限默认 `1<<22`，未触顶） |
 | 绑核 | 无（`server_cpus=none client_cpus=none`） |
 
 测量期间没有构建、编译或其它基准进程；除矩阵本身外没有持续负载。
@@ -154,7 +95,7 @@ server 与 client 都加 `LCZ_SHM_DISABLE_DIRECT_WRITE=1`，两端都强制走�
 - **堆分配**：client 与 server 都链接 `bench_alloc_counter`（替换全局
   `operator new/delete`），取测量窗口前后差值 / 成功数。计数是进程级的，
   包含该进程所有线程；每次案例起新进程，所以不跨案例累积。
-- **服务端窗口**：`__measure_mark` 到达时移动基线（见 2.3）；4 个 mark 请求及其响应
+- **服务端窗口**：`__measure_mark` 到达时移动基线（见 2.2）；4 个 mark 请求及其响应
   落在窗口内，量级 ≤4 次/案例，仅在大载荷、低 QPS 的组里可见（json 1MB 的 1.002）。
 - **拷贝计数器**：`write_copy_frames` / `read_copy_frames` 只埋在本仓库旧的
   `write_request/read_*` 拷贝路径；`heap_flat_frames` 只埋 `flat_write_body`；
@@ -164,7 +105,7 @@ server 与 client 都加 `LCZ_SHM_DISABLE_DIRECT_WRITE=1`，两端都强制走�
 - **CPU**：`getrusage(RUSAGE_SELF)`，client/server 各取窗口差值；含各自进程内的所有线程，
   不是单 worker 口径。
 - **失败**：`send_fail` = 发送返回 false；`resp_timeout` = 等待响应 5 s 超时。
-  `notify_errors`（client 与 server）本轮全部为 0。
+  `notify_errors`（client 与 server）全部为 0。
 - **吞吐**：QPS 以 10 s 测量窗口计，不含 shutdown 收尾。
 
 ### 4.3 复现
@@ -279,7 +220,7 @@ QPS 为中位数 [最小–最大]；百分位为 4 线程每轮分位数取中�
 
 flat 相对 proto 的 1.53×/1.54×/3.25×/9.83×（16B→1MB）不是拷贝次数差异：
 两者都把 body 直接写进/读出 ring，差距在 protobuf 的编解码 CPU 与每请求分配
-（client 10 次、server 14 次；`e49ec76` 上 server 为 15，见 §9）。
+（client 10 次、server 14 次；后续版本上 server 为 15，见 §9）。
 JSON 的 2 次拷贝只是客户端进程内计数；服务端的计数见 6.4，同样是每往返 2 次。
 
 ### 6.4 服务端成本（4 线程，进程级，每成功请求）
@@ -328,8 +269,7 @@ JSON 的 2 次拷贝只是客户端进程内计数；服务端的计数见 6.4�
 | json | 65,536 | 60.00 | 1.00/1.00 | 0.00 | 0.00/0 | 59.00 | 0.00/0 | 1.00/1.00 | 65617 | 0.00 |
 | json | 1,048,576 | 64.04 | 1.00/1.00 | 0.00 | 0.00/0 | 63.04 | 0.00/0 | 1.00/1.00 | 1048655 | 0.00 |
 
-注：本表是 `a9e093d` 的实测值。在 `e49ec76` 上复核时 proto 服务端的 `srv alloc/req`
-变为 15.00 / 15.59 / 15.51（16B / 64KB / 1MB），其余路径与各列不变；原因与 A/B 复测见 §9。
+注：在后续版本 `e49ec76` 上复核时，proto 服务端的 `srv alloc/req` 变为 15.00 / 15.59 / 15.51（16B / 64KB / 1MB），其余路径与各列不变；原因与 A/B 复测见 §9。
 
 读法：
 
@@ -341,7 +281,7 @@ JSON 的 2 次拷贝只是客户端进程内计数；服务端的计数见 6.4�
   约为 payload + 79 B（64KB 为 +81 B）。两端的分配次数也接近（client 51–64、server 50–63）。
 - **proto 的 0 拷贝计数只说明没有走旧拷贝函数**，服务端仍有 14 次/请求的解析分配。
 - **1MB 时 proto/json 的服务端 sys 时间异常高**（1.51 ms、1.84 ms/请求）。这只是观测：
-  可能与每请求大块内存的分配/释放触发 mmap/munmap 有关，本轮没有对内核路径做归因，
+  可能与每请求大块内存的分配/释放触发 mmap/munmap 有关，未对内核路径做归因，
   不能当成结论。flat 与 flat-heap 在同样载荷下 sys 只有 8.5/9.9 µs。
 
 ### 6.5 环尺寸扫描（1KB，4 线程，中位数）
@@ -427,26 +367,26 @@ JSON 降到 0.51×。这是语义参照，默认应使用每线程一个 client�
 - 服务端统计窗口由第一个 `__measure_mark` 决定，4 个 mark 请求及其响应落在窗口内
   （≤4 次/案例）；在 json 1MB 这类低 QPS 组里表现为 0.2% 的帧数偏差。
 - 未绑核，机器是共享 VM；每轮 10 s、共 3 轮，表中给中位数与重复区间，不取单次值。
-- 延迟为全量采样的分位数（每轮每线程容量上限 `1<<22`，本轮未触顶）；
+- 延迟为全量采样的分位数（每轮每线程容量上限 `1<<22`，未触顶）；
   百分位列是每轮分位数取中位数，不是把 3 轮样本合并后重算。
 - 8 线程失败只区分了发送失败与 5 s 超时，没有记录失败请求各自的等待时长；
-  本轮 18 次全部是超时。
+  18 次全部是超时。
 - 1MB proto/json 的服务端 sys 时间异常高，只记录观测值，未做内核归因。
 - 本矩阵只比较本仓库四条路径，不含与 brpc 等其它 RPC 实现的横向对比。
 
-## 9. 当前 HEAD 验证（2026-12-01）
+## 9. 后续版本复核
 
-### 9.1 为什么重跑
+### 9.1 复核原因
 
-§2–§8 的数据对应 `a9e093d54ce8`。此后 `main` 上的提交改动了被测程序：`7a6b475`
-（`rpc/src/general/net.hpp`，`MuduoClient` 连接状态的线程安全修复，外加 7 个 TCP
-集成测试）与 `e49ec76`（把 `rpc/muduo` 指到两个 UAF 修复：`2711745e` 在
+§2–§8 的数据对应基线提交 `a9e093d54ce8`。基线之后，`main` 上的提交改动了被测程序：
+`7a6b475`（`rpc/src/general/net.hpp`，`MuduoClient` 连接状态的线程安全修复，外加 7 个
+TCP 集成测试）与 `e49ec76`（把 `rpc/muduo` 指到两个 UAF 修复：`2711745e` 在
 `Channel::HandleEvent` 先快照回调再派发，`67e91526` 让排队中的 `SendInLoop` 任务
 持有 `shared_from_this()`）。
 
 这些改动不触碰 SHM 数据面源码，但 `ShmServerProto` 的 worker 事件循环用 dlmuduo
 `Channel` 包装客户端 `req_fd`（`rpc/src/server/shm_server_proto.hpp:155`），因此不能
-只凭 diff 断言无影响。本轮在 `e49ec76c71ac` 上重跑核心矩阵，确认旧矩阵是否仍可
+只凭 diff 断言无影响。复核在 `e49ec76c71ac` 上重跑核心矩阵，确认基线矩阵是否仍可
 代表 SHM 数据路径。
 
 ### 9.2 代码与构建
@@ -480,7 +420,7 @@ git diff a9e093d e49ec76 -- rpc/muduo
 - CSV：`shm-matrix-2026-12-01-core@e49ec76.csv`，55 行（表头 + 54 数据行），44 列，
   ERROR 行 0，字段数漂移行 0，sha256 `fb3f0d841d989f09cba9db0e532b10faec1b8c171bcaca306a092885d7a19e25`。
 - 侧车 `shm-matrix-2026-12-01-core@e49ec76.csv.meta.txt`：`commit=e49ec76c71ac
-  branch=main`、`result=PASS ok=54 total=54`，起止 `2026-12-01T01:54:47Z`–`02:06:31Z`。
+  branch=main`、`result=PASS ok=54 total=54`。
 - 范围：proto / flat / flat-heap × 16B / 64KB / 1MB × 1/4 线程，8 MB 环，3 轮，共 54 案例。
   未跑 json，未跑环尺寸扫描与 shared 组。
 - 实现方式：把 `run_shm_matrix.sh` 复制为同目录的临时脚本，只做两处修改——主矩阵
@@ -499,7 +439,7 @@ OUT=/tmp/shm_core.csv REPS=3 WARMUP=2 DURATION=10 WORKERS=4 \
 
 QPS 为 3 轮中位数；P50/P99 为 4 线程每轮分位数取中位数。
 
-| path | payload | 1t QPS 旧 → 新 | 4t QPS 旧 → 新 | 4t P50/P99 旧 → 新 (µs) |
+| path | payload | 1t QPS 基线 → 复核 | 4t QPS 基线 → 复核 | 4t P50/P99 基线 → 复核 (µs) |
 |---|---:|---:|---:|---:|
 | flat | 16 | 38,385 → 39,327 | 346,095 → 356,478 | 9/28 → 9/19 |
 | flat | 65,536 | 19,058 → 19,913 | 107,199 → 123,253 | 32/91 → 28/76 |
@@ -511,15 +451,15 @@ QPS 为 3 轮中位数；P50/P99 为 4 线程每轮分位数取中位数。
 | proto | 65,536 | 9,816 → 10,074 | 32,984 → 31,437 | 102/293 → 117/279 |
 | proto | 1,048,576 | 408 → 406 | 1,417 → 1,455 | 2,684/5,806 → 2,681/4,186 |
 
-与旧矩阵逐格对齐（只看 `mode=thread` 的 3 个旧样本的 min–max）：18 格中 14 格的新
-中位数落在旧区间内；4 格越界，但只越过边缘 1.3–3.5%，方向两上两下——`flat 16B 4t`
+与基线矩阵逐格对齐（只看 `mode=thread` 的 3 个基线样本的 min–max）：18 格中 14 格的
+复核中位数落在基线区间内；4 格越界，但只越过边缘 1.3–3.5%，方向两上两下——`flat 16B 4t`
 +2.2%、`flat-heap 64KB 4t` +3.4%、`proto 16B 4t` +1.3%、`proto 64KB 4t` −3.5%。
-旧矩阵自身轮间跨度就有 10–40%（如 `flat 64KB 4t` 为 88,037–130,672），这些偏差在
+基线矩阵自身轮间跨度就有 10–40%（如 `flat 64KB 4t` 为 88,037–130,672），这些偏差在
 重复噪声内。
 
 比值：
 
-| 4t 比值 | 旧 | 新 |
+| 4t 比值 | 基线 | 复核 |
 |---|---:|---:|
 | flat / flat-heap @16B | 1.04× | 1.08× |
 | flat / flat-heap @64KB | 1.72× | 1.86× |
@@ -533,18 +473,18 @@ QPS 为 3 轮中位数；P50/P99 为 4 线程每轮分位数取中位数。
 
 ### 9.5 结论
 
-- **吞吐、延迟与拷贝/分配结构仍由旧矩阵代表**。除下面一条外，两端 `alloc/req`
+- **吞吐、延迟与拷贝/分配结构仍由基线矩阵代表**。除下面一条外，两端 `alloc/req`
   （flat 0、flat-heap 2/3、proto client 10）、PAD 帧（flat 每请求 1 个 56 B，双向）、
-  heap 帧（flat-heap 每请求 1 次）都与旧矩阵一致。
+  heap 帧（flat-heap 每请求 1 次）都与基线矩阵一致。
 - **唯一真实差异：proto 服务端 `srv_alloc/req` 由 14 变为 15**（16B 15.0003，
   64KB 15.59，1MB 15.51）。`ShmServerProto` 用 dlmuduo `Channel` 包装 `req_fd`，其读
   回调按值捕获 `[this, entry, req_fd]`（`shared_ptr` 16 B + 指针 8 B + fd 4 B，超出
   libstdc++ `std::function` 的 16 B 小对象缓冲）；`Channel::HandleEvent` 为修 UAF 在
   入口把五个回调拷贝到栈上，每次事件因此多一次堆分配。flat/flat-heap 的服务端是
   各自手写的 epoll 循环，不经过 `Channel`，分配数不变。A/B 证据：在同一台机器上用
-  §2.1 记录的旧二进制（server sha256 `05ee3088…`）复测 proto 16B 4t，得到
+  §2.1 记录的基线二进制（server sha256 `05ee3088…`）复测 proto 16B 4t，得到
   `srv_alloc/ok = 14.0003`（33,367,106 / 2,383,320），新二进制为 15.0003，差异来自
   该修复而非环境漂移；吞吐与延迟没有可见代价（9.4）。这是 UAF 修复的固定成本，
   若要去掉，可让回调持 `shared_ptr`、快照时只拷贝指针，属于另一项改动。
-- 因此：**旧矩阵仍可代表 SHM 数据路径**；需要改读的数字只有 §6.4 与 §7 中 proto
+- 因此：**基线矩阵仍可代表 SHM 数据路径**；需要改读的数字只有 §6.4 与 §7 中 proto
   服务端的分配数（14 → 15），其它数字与结论不更新。

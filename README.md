@@ -24,30 +24,30 @@ Author: lczllx · Language: C++20 · Network: dlmuduo · Transport: TCP & SHM (b
 
 Test environment: 4C8G cloud VM, Ubuntu 22.04, g++ 11.4.0, all Protobuf, echo payload. brpc 1.17.0.
 
-Method: the brpc column takes the median of its per-second samples (`-connection_type=single`, `pooled` for the 4-thread row); that output carries only mean latency, so the brpc P99 cells are left blank. The lyqtRpc column is a 30-second steady-state run (TCP: the steady section of `example/benchmark/run_benchmark.sh`; SHM: `example/shm/run_shm_benchmark.sh proto`; override the duration with `STEADY_SECS`).
+Method: the brpc column takes the median of its per-second samples (`-connection_type=single`, `pooled` for the 4-thread row); that output carries only mean latency, so the brpc P99 cells are left blank. The lyqtRpc columns are 30-second steady-state runs on the same host: the **chenshuo muduo** columns predate the migration to dlmuduo, and the **dlmuduo** columns take the median of three runs, with the network library's hot-path logging disabled — its default DEBUG level writes one line per poll.
 
 ### Single-thread latency & throughput
 
-| Payload | brpc TCP | lyqtRpc TCP Proto | lyqtRpc SHM Proto ZC |
-|---|---:|---:|---:|
-| 16B QPS | 14,038 | 10,094 | **28,561** |
-| 16B mean | 69μs | 98μs | — |
-| 16B P99 | — | 146μs | **36μs** |
-| 64KB QPS | 4,241 | 2,209 | **12,888** |
-| 64KB mean | 227μs | 444μs | — |
-| 64KB P99 | — | 707μs | **120μs** |
+| Payload | brpc TCP | lyqtRpc TCP Proto (chenshuo muduo) | lyqtRpc TCP Proto (dlmuduo) | lyqtRpc SHM Proto ZC (chenshuo muduo) | lyqtRpc SHM Proto ZC (dlmuduo) |
+|---|---:|---:|---:|---:|---:|
+| 16B QPS | 14,038 | 10,094 | 7,698 | **28,561** | 23,872 |
+| 16B mean | 69μs | 98μs | 129μs | — | — |
+| 16B P99 | — | 146μs | 290μs | **36μs** | 65μs |
+| 64KB QPS | 4,241 | 2,209 | 1,519 | **12,888** | 8,750 |
+| 64KB mean | 227μs | 444μs | 630μs | — | — |
+| 64KB P99 | — | 707μs | 1,082μs | **120μs** | 193μs |
 
 ### 4-thread concurrency
 
-| Metric | brpc TCP | lyqtRpc TCP Proto | lyqtRpc SHM Proto ZC |
-|---|---:|---:|---:|
-| QPS | 47,075 | 33,379 | **127,197** |
-| Mean | 82μs | 119μs | — |
-| P99 | — | 217μs | **52μs** |
+| Metric | brpc TCP | lyqtRpc TCP Proto (chenshuo muduo) | lyqtRpc TCP Proto (dlmuduo) | lyqtRpc SHM Proto ZC (chenshuo muduo) | lyqtRpc SHM Proto ZC (dlmuduo) |
+|---|---:|---:|---:|---:|---:|
+| QPS | 47,075 | 33,379 | 23,301 | 127,197 | **135,063** |
+| Mean | 82μs | 119μs | 171μs | — | — |
+| P99 | — | 217μs | 420μs | **52μs** | 53μs |
 
-SHM throughput is 2.0× brpc's TCP path at 16B single-thread, 3.0× at 64KB, and 2.7× at 4 threads. The TCP path reaches ≈72% of brpc at 16B single-thread and ≈52% at 64KB, stemming from bthread coroutines, IOBuf zero-copy chains, and baidu_std multiplexing in brpc.
+The gap between the two lyqtRpc column sets reflects the code and machine state at the time of each run, not the network library alone: rebuilt on the same host, the pre-migration chenshuo-muduo revision reaches only 0.60–0.85× of the earlier muduo figures (SHM 4 threads excepted, at 1.03×). In a same-host paired A/B, dlmuduo is 0.98× the old fork at TCP 16B single-thread, 0.90× at TCP 16B 4 threads and 1.15× at TCP 64KB single-thread; the SHM 16B single-thread and 4-thread cells are at parity or slightly better (the SHM 64KB single-thread difference is not yet attributed). On the dlmuduo columns, SHM is 1.7× brpc at 16B single-thread, 2.1× at 64KB and 2.9× at 4 threads; TCP reaches ≈55% of brpc at 16B single-thread, ≈36% at 64KB and ≈50% at 4 threads.
 
-The P2 matrix — flat direct vs flat heap fallback vs proto vs JSON, four payloads, 1/4/8 threads, 3 reps, ring-size scan, shared-client reference, plus per-request CPU and allocation counters — is in [docs/benchmark/shm-matrix-2026-11.md](docs/benchmark/shm-matrix-2026-11.md), together with the machine/toolchain, compile flags, and exact repro commands.
+The P2 matrix — flat direct vs flat heap fallback vs proto vs JSON, four payloads, 1/4/8 threads, 3 reps, ring-size scan, shared-client reference, plus per-request CPU and allocation counters — is in [docs/benchmark/shm-matrix.md](docs/benchmark/shm-matrix.md), together with the machine/toolchain, compile flags, and exact repro commands.
 
 ## Quick Start
 
@@ -135,7 +135,7 @@ lyqtRpc/
 │   │   ├── client/           # RpcClient, ClientDiscover, CircuitBreaker, ShmClient
 │   │   ├── server/           # RpcServer, Registry, LeaderElection, ShmServer
 │   │   └── general/          # ShmChannel, LVProtocol, MessageFactory, Serializer, Logger
-│   ├── tests/                # 303 GTest cases
+│   ├── tests/                # 304 GTest cases
 │   ├── example/              # Examples + benchmarks
 │   ├── proto/                # Protobuf definitions
 │   └── muduo/                # dlmuduo network lib (Git submodule)
@@ -185,7 +185,7 @@ First build downloads and compiles all deps (protobuf / curl / jsoncpp / flatbuf
 
 ## Roadmap
 
-- [x] GitHub Actions CI (build + unit tests + SHM smoke test + ASan/UBSan + TSan + libFuzzer)
+- [x] GitHub Actions CI (build + full unit suite against etcd + FlatBuffers gate assertion + Prometheus /metrics, SHM zero-copy and API Gateway smoke tests + consistent-hash distribution check + Docker image; separate ASan/UBSan, TSan and libFuzzer jobs)
 - [x] Docker image + docker-compose
 - [x] etcd registry backend (Lease + LCZ_ETCD env-var switch)
 - [x] Three-state circuit breaker (method×host, configurable)
@@ -201,6 +201,6 @@ First build downloads and compiles all deps (protobuf / curl / jsoncpp / flatbuf
 - etcd heartbeat re-registers on every keepalive failure (lease TTL too short), write amplification under load
 - SHM zero-copy covers both directions for Protobuf and FlatBuffers on the fast path: FlatBuffers builds directly into the ring when the encoded frame fits the remaining contiguous space, otherwise it falls back to a heap builder plus one body copy (`LCZ_SHM_DISABLE_DIRECT_WRITE=1` forces the fallback); JSON SHM frames copy on both ends; a Protobuf write falls back to one string copy when the frame does not fit the contiguous ring tail. On the client a Flat response skips the `RpcResponse`/JSON bridge only when `setFlatResponseHandler()` is set, and the handler view is valid only during the callback (copy anything retained)
 - No auth / encryption; no streaming RPC; Topic has no persistence
-- Unit tests cover core modules, circuit breaker, registry, load balancing, retry/backoff, topic, the SHM adaptor, and a real-TCP integration layer: framing (sticky/split/half frames), out-of-order response IDs, timeouts and late responses, a server process killed mid-call, invalid and oversized frames, no auto-reconnect after disconnect, and concurrent send/shutdown on a shared client. Still untested: registry and gateway over real TCP, negative-length frames (they wait forever by design), and complete frames of 10MB or more (the 10MB cap only fires on incomplete frames, so such a frame is closed mid-stream)
+- Unit tests cover core modules, circuit breaker, registry, load balancing, retry/backoff, topic, the SHM adaptor, the SHM channel concurrency contract (one channel written by several threads, a shared client with concurrent `send()`/`send_flat()`, flat direct-write and heap fallback, and the response-direction fast path), and a real-TCP integration layer: framing (sticky/split/half frames), out-of-order response IDs, timeouts and late responses, a server process killed mid-call, invalid and oversized frames, no auto-reconnect after disconnect, and concurrent send/shutdown on a shared client. Still untested: registry and gateway over real TCP, negative-length frames (they wait forever by design), and complete frames of 10MB or more (the 10MB cap only fires on incomplete frames, so such a frame is closed mid-stream)
 
 

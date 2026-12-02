@@ -24,30 +24,30 @@
 
 测试环境：4C8G 云机, Ubuntu 22.04, g++ 11.4.0, 全部 Protobuf 序列化, echo 字符串回显。brpc 1.17.0。
 
-测试方法：brpc 侧为逐秒采样取中位数（`-connection_type=single`，4 线程为 `pooled`），其输出只有平均延迟，故 P99 留空；lyqtRpc 侧为 30 秒稳态压测（TCP 走 `example/benchmark/run_benchmark.sh` 的稳态档，SHM 走 `example/shm/run_shm_benchmark.sh proto`，`STEADY_SECS` 可改时长）。
+测试方法：brpc 侧为逐秒采样取中位数（`-connection_type=single`，4 线程为 `pooled`），其输出只有平均延迟，故 P99 留空。lyqtRpc 各列均为同一台机器上的 30 秒稳态压测：**chenshuo muduo** 两列测于迁移到 dlmuduo 之前，**dlmuduo** 两列取三次运行的中位数，测量时关闭网络库热路径日志——dlmuduo 的默认 DEBUG 级别每次 poll 打一行。
 
 ### 单线程延迟与吞吐
 
-| 载荷 | brpc TCP | lyqtRpc TCP Proto | lyqtRpc SHM Proto ZC |
-|---|---:|---:|---:|
-| 16B QPS | 14,038 | 10,094 | **28,561** |
-| 16B 平均延迟 | 69μs | 98μs | — |
-| 16B P99 | — | 146μs | **36μs** |
-| 64KB QPS | 4,241 | 2,209 | **12,888** |
-| 64KB 平均延迟 | 227μs | 444μs | — |
-| 64KB P99 | — | 707μs | **120μs** |
+| 载荷 | brpc TCP | lyqtRpc TCP Proto (chenshuo muduo) | lyqtRpc TCP Proto (dlmuduo) | lyqtRpc SHM Proto ZC (chenshuo muduo) | lyqtRpc SHM Proto ZC (dlmuduo) |
+|---|---:|---:|---:|---:|---:|
+| 16B QPS | 14,038 | 10,094 | 7,698 | **28,561** | 23,872 |
+| 16B 平均延迟 | 69μs | 98μs | 129μs | — | — |
+| 16B P99 | — | 146μs | 290μs | **36μs** | 65μs |
+| 64KB QPS | 4,241 | 2,209 | 1,519 | **12,888** | 8,750 |
+| 64KB 平均延迟 | 227μs | 444μs | 630μs | — | — |
+| 64KB P99 | — | 707μs | 1,082μs | **120μs** | 193μs |
 
 ### 4 线程并发
 
-| 指标 | brpc TCP | lyqtRpc TCP Proto | lyqtRpc SHM Proto ZC |
-|---|---:|---:|---:|
-| QPS | 47,075 | 33,379 | **127,197** |
-| 平均延迟 | 82μs | 119μs | — |
-| P99 | — | 217μs | **52μs** |
+| 指标 | brpc TCP | lyqtRpc TCP Proto (chenshuo muduo) | lyqtRpc TCP Proto (dlmuduo) | lyqtRpc SHM Proto ZC (chenshuo muduo) | lyqtRpc SHM Proto ZC (dlmuduo) |
+|---|---:|---:|---:|---:|---:|
+| QPS | 47,075 | 33,379 | 23,301 | 127,197 | **135,063** |
+| 平均延迟 | 82μs | 119μs | 171μs | — | — |
+| P99 | — | 217μs | 420μs | **52μs** | 53μs |
 
-SHM 路径吞吐是 brpc TCP 的 2.0 倍（16B 单线程）、3.0 倍（64KB 单线程）、2.7 倍（4 线程）。TCP 路径单线程 16B QPS 约为 brpc 的 72%，64KB 降至 52%，根因是 bthread 协程、IOBuf 零拷贝链、baidu_std 多路复用等架构差异。
+两组 lyqtRpc 列之间的差距来自各自运行时的代码与机器状态，而不只是换网络库：把迁移前的 chenshuo muduo 提交在本机重编重测，它只有此前 muduo 数字的 0.60–0.85 倍（SHM 4 线程除外，1.03 倍）。同机配对的 A/B 显示，dlmuduo 相对旧 fork 在 TCP 16B 单线程为 0.98 倍、TCP 16B 4 线程 0.90 倍、TCP 64KB 单线程 1.15 倍；SHM 16B 单线程与 4 线程持平或略好（SHM 64KB 单线程的差异尚未归因）。按 dlmuduo 列看，SHM 在 16B 单线程是 brpc 的 1.7 倍、64KB 2.1 倍、4 线程 2.9 倍；TCP 在 16B 单线程约为 brpc 的 55%、64KB 约 36%、4 线程约 50%。
 
-P2 矩阵（Flat 直写 / Flat 堆回退 / Proto / JSON 四条路径 × 四档载荷 × 1/4/8 线程，3 次重复，另含环尺寸扫描、共享 client 参照、逐请求 CPU 与分配计数）见 [docs/benchmark/shm-matrix-2026-11.md](docs/benchmark/shm-matrix-2026-11.md)，机器与工具链、编译参数、复现命令都在该报告中。
+P2 矩阵（Flat 直写 / Flat 堆回退 / Proto / JSON 四条路径 × 四档载荷 × 1/4/8 线程，3 次重复，另含环尺寸扫描、共享 client 参照、逐请求 CPU 与分配计数）见 [docs/benchmark/shm-matrix.md](docs/benchmark/shm-matrix.md)，机器与工具链、编译参数、复现命令都在该报告中。
 
 ## 快速开始
 
@@ -135,7 +135,7 @@ lyqtRpc/
 │   │   ├── client/           # RpcClient, ClientDiscover, 熔断器, ShmClient 系列
 │   │   ├── server/           # RpcServer, Registry, 选举, ShmServer 系列
 │   │   └── general/          # ShmChannel, LVProtocol, 消息工厂, 序列化器, 日志
-│   ├── tests/                # 303 个 GTest 单测
+│   ├── tests/                # 304 个 GTest 单测
 │   ├── example/              # 示例 + 压测
 │   ├── proto/                # protobuf 定义
 │   └── muduo/                # dlmuduo 网络库（Git 子模块）
@@ -185,7 +185,7 @@ cmake --build build-vcpkg -j$(nproc)
 
 ## 规划
 
-- [x] Github Actions CI（编译 + 单测 + SHM smoke test + ASan/UBSan + TSan + libFuzzer）
+- [x] Github Actions CI（编译 + etcd 下全量单测 + FlatBuffers 门控断言 + Prometheus /metrics、SHM 零拷贝、API 网关三个 smoke test + 一致性哈希分布检查 + Docker 镜像；另有 ASan/UBSan、TSan、libFuzzer 三个独立 job）
 - [x] Docker 镜像 + docker-compose 编排
 - [x] etcd 注册存储（Lease + 环境变量切换 Memory/Etcd 后端）
 - [x] 三态熔断器（method×host 粒度，环境变量可配）
@@ -201,6 +201,6 @@ cmake --build build-vcpkg -j$(nproc)
 - etcd 心跳每次 keepalive 失败后重新注册（Lease TTL 偏短），高频场景有写放大
 - SHM 零拷贝的快速路径双向覆盖 Protobuf 与 FlatBuffers：FlatBuffers 在编码结果放得进 ring 剩余连续空间时直接构建，否则回退到堆构建 + 一次 body 拷贝（`LCZ_SHM_DISABLE_DIRECT_WRITE=1` 强制回退）；JSON 帧两端都拷贝；Protobuf 帧跨 ring 尾部时写端回退一次 string 拷贝。客户端只有设置 `setFlatResponseHandler()` 后 Flat 响应才跳过 `RpcResponse`/JSON 桥接，且回调拿到的视图只在回调期间有效（要保留必须拷贝）
 - 无鉴权/加密、无流式 RPC、Topic 无持久化
-- 单测已覆盖核心模块、熔断器、注册中心、负载均衡、重试/退避、Topic、SHM 适配层与真实 TCP 链路：粘包/拆包/半包、乱序响应 ID、超时与迟到响应、服务端进程被中途杀死、非法帧与超长帧、断连不自动重连、共享 client 并发发送与关闭。尚未覆盖：注册中心与网关的真实 TCP、负长度帧（按设计永久等待）、≥10MB 的完整帧（10MB 上限只对不完整帧生效，这种帧在流式到达途中就会被关闭）
+- 单测已覆盖核心模块、熔断器、注册中心、负载均衡、重试/退避、Topic、SHM 适配层、SHM 并发契约（同一通道多线程写、共享 client 多线程 `send()`/`send_flat()`、Flat 直写与堆回退、响应方向快路径）与真实 TCP 链路：粘包/拆包/半包、乱序响应 ID、超时与迟到响应、服务端进程被中途杀死、非法帧与超长帧、断连不自动重连、共享 client 并发发送与关闭。尚未覆盖：注册中心与网关的真实 TCP、负长度帧（按设计永久等待）、≥10MB 的完整帧（10MB 上限只对不完整帧生效，这种帧在流式到达途中就会被关闭）
 
 
