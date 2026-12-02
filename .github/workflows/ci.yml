@@ -98,6 +98,25 @@ jobs:
         working-directory: rpc/build
         run: cmake --build . -j$(nproc)
 
+      # 防止 FlatBuffers 依赖缺失时静默少 26 个用例：tests/CMakeLists.txt 的
+      # if(TARGET lcz_flatbuf) 门控在找不到 flatc/头文件时只打 CMake WARNING，
+      # 三个 ZC 测试文件会直接消失而 CI 仍然全绿。这里确认生成头存在，且二进制
+      # 里确有受门控的 suite。
+      - name: Assert FlatBuffers-gated tests are built
+        working-directory: rpc/build
+        run: |
+          if [ ! -f flatbuf_generated/rpc_message_generated.h ]; then
+            echo "::error ::FlatBuffers schema header missing - flatc/libflatbuffers-dev not found?"
+            exit 1
+          fi
+          ./bin/lcz_rpc_unit_tests --gtest_list_tests > /tmp/gtest_list.txt
+          for suite in ShmZcReaderTest ShmZcDirectTest ShmZeroCopyPathTest; do
+            grep -q "^${suite}\." /tmp/gtest_list.txt || {
+              echo "::error ::test suite ${suite} missing - FlatBuffers dependency not found?"
+              exit 1
+            }
+          done
+
       - name: Run unit tests
         working-directory: rpc/build
         env:
@@ -303,6 +322,25 @@ jobs:
         working-directory: rpc/build-asan
         run: cmake --build . -j$(nproc)
 
+      # 同 build-and-test：FlatBuffers 缺失时 ZC 用例会静默消失，不能只靠全绿通过。
+      - name: Assert FlatBuffers-gated tests are built
+        working-directory: rpc/build-asan
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          if [ ! -f flatbuf_generated/rpc_message_generated.h ]; then
+            echo "::error ::FlatBuffers schema header missing - flatc/libflatbuffers-dev not found?"
+            exit 1
+          fi
+          ./bin/lcz_rpc_unit_tests --gtest_list_tests > /tmp/gtest_list.txt
+          for suite in ShmZcReaderTest ShmZcDirectTest ShmZeroCopyPathTest; do
+            grep -q "^${suite}\." /tmp/gtest_list.txt || {
+              echo "::error ::test suite ${suite} missing - FlatBuffers dependency not found?"
+              exit 1
+            }
+          done
+
       - name: Run unit tests under ASan + UBSan
         working-directory: rpc/build-asan
         env:
@@ -366,6 +404,24 @@ jobs:
       - name: Build tests with ThreadSanitizer
         working-directory: rpc/build-tsan
         run: cmake --build . -j$(nproc)
+
+      # 同 build-and-test：FlatBuffers 缺失时 ZC 用例会静默消失，不能只靠全绿通过。
+      - name: Assert FlatBuffers-gated tests are built
+        working-directory: rpc/build-tsan
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          if [ ! -f flatbuf_generated/rpc_message_generated.h ]; then
+            echo "::error ::FlatBuffers schema header missing - flatc/libflatbuffers-dev not found?"
+            exit 1
+          fi
+          ./bin/lcz_rpc_unit_tests --gtest_list_tests > /tmp/gtest_list.txt
+          for suite in ShmZcReaderTest ShmZcDirectTest ShmZeroCopyPathTest; do
+            grep -q "^${suite}\." /tmp/gtest_list.txt || {
+              echo "::error ::test suite ${suite} missing - FlatBuffers dependency not found?"
+              exit 1
+            }
+          done
 
       # dlmuduo 的 LoopThread 在析构时于锁内 Quit() 再 join，EventLoop 唤醒写与
       # eventfd close 之间有明确 happens-before，无需额外抑制文件。
