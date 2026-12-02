@@ -1,4 +1,5 @@
 // SHM + Protobuf 零拷贝 压测 Server
+#include "log_system/lcz_log.h" // dlmuduo 自带的日志库（与 lcz 是两套）
 #include "src/server/shm_server_proto.hpp"
 #include "src/general/message.hpp"
 #include "src/general/log_system/lcz_log.h"
@@ -10,6 +11,9 @@ std::atomic<bool> running{true};
 
 int main() {
     lcz::LoggerManager::getInstance().rootLogger()->setLevel(lcz::LogLevel::value::ERROR);
+    // dlmuduo 的 root logger 与 lcz 是两套，默认 DEBUG：事件循环每次 Poll 都打
+    // 一行调试日志（且不带换行），格式化与写出的 CPU 会混进压测结果。
+    dlmuduo::LoggerManager::getInstance().rootLogger()->setLevel(dlmuduo::LogLevel::value::ERROR);
     signal(SIGINT,  [](int){ running = false; });
     signal(SIGTERM, [](int){ running = false; });
 

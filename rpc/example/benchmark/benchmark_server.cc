@@ -1,3 +1,4 @@
+#include "log_system/lcz_log.h" // dlmuduo 自带的日志库（与 lcz 是两套）
 #include "src/server/rpc_server.hpp"
 #include "src/general/message.hpp"
 #include "src/general/metrics.hpp"
@@ -23,6 +24,9 @@ static void heavy_compute_proto(const lcz_rpc::BaseConnection::ptr&, const Heavy
 
 int main(int argc, char* argv[]) {
     lcz::LoggerManager::getInstance().rootLogger()->setLevel(lcz::LogLevel::value::FATAL);
+    // dlmuduo 的 root logger 与 lcz 是两套，默认 DEBUG：事件循环每次 Poll 都打
+    // 一行调试日志（且不带换行），格式化与写出的 CPU 会混进压测结果。
+    dlmuduo::LoggerManager::getInstance().rootLogger()->setLevel(dlmuduo::LogLevel::value::ERROR);
 
     int port = 8889, registry_port = 8080, rate_limit = 0;
     int metrics_port = 9090; // 可配置：同机多服务时避免 9090 冲突
