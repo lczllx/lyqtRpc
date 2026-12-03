@@ -248,6 +248,16 @@ namespace lcz_rpc
         static bool handshake_client(int conn_fd, int &req_fd, int &resp_fd,
                                      std::string &shm_name);
 
+        // 会话存活通道：握手用的 AF_UNIX 连接在会话期间保持打开，Server 靠
+        // 它感知 Client 退出（进程死亡/关闭 socket 时 epoll 报 EPOLLHUP）。
+        // eventfd 两侧各持一份 fd，无法反映对端关闭，所以需要这条控制连接。
+        // fd 由外部传入，destroy() 负责关闭；与事件通知 fd 一样移交所有权。
+        void set_peer_fd(int fd) { _peer_fd = fd; }
+        int peer_fd() const { return _peer_fd; }
+        // 读空控制 socket：true = 对端已关闭（EOF 或错误），false = 仍存活。
+        // 意外数据被丢弃并继续排空，避免水平触发下反复唤醒。
+        static bool peer_socket_closed(int fd);
+
         int req_notify_fd() const { return _req_notify_fd; }   // Client→Server
         int resp_notify_fd() const { return _resp_notify_fd; } // Server→Client
 
@@ -443,6 +453,7 @@ namespace lcz_rpc
         std::string _name;
         int _req_notify_fd = -1;
         int _resp_notify_fd = -1;
+        int _peer_fd = -1; // 会话存活用 AF_UNIX 连接（见 set_peer_fd）
         std::atomic<uint64_t> _notify_errors{0};
         std::atomic<bool> _req_notify_broken{false};
         std::atomic<bool> _resp_notify_broken{false};

@@ -3,10 +3,14 @@
 // 测什么（短时单测触发不了的生命周期问题）：
 //   1. 持续收发 + 高频 ring 回绕：小环上两个线程压缩写 Flat 请求，逐条校验
 //      回显字节，并断言 fd / 线程数 / 段数在流量前后不变。
-//   2. 高频 client connect/disconnect：常驻 helper 服务端上，一个 steady
-//      client 与大量短命 client 并行；固化 `max_clients` 为「服务器生命周期
-//      累计会话上限」（第 M+1 个连接被拒）与「断连不回收服务端会话资源」这
-//      两个当前行为；测试进程只含 client 侧，fd / 线程必须每轮回基线。
+//   2. 高频 client connect/disconnect：同一个长期运行的 helper 服务端上反复
+//      接入/断开，累计会话数远超 max_clients。验证：
+//        - max_clients 是并发上限：占满后新连接被立即关闭；
+//        - 客户端退出后服务端回收会话资源（段 unlink、eventfd 关闭），
+//          helper 的 fd / 线程 / 段数回到基线，槽位编号可复用；
+//        - 一个 client 的生命周期不影响其他会话（steady client 全程可用）。
+//      会话死亡由客户端关闭握手 socket 触发（存活通道，见 shm_channel.hpp
+//      set_peer_fd），服务端不能在 eventfd 上感知对端关闭。
 //   3. 高频 server 重启 / 异常退出：每轮起 helper → 往返 → SIGKILL → 收尸 →
 //      客户端判死 → 再起；断言旧段在下一轮被 reclaim_stale_segment 回收
 //      （段数恒为 1，不累积）。
@@ -20,13 +24,6 @@
 //     构建降低 K。
 // 不测什么：并发写入契约见 test_shm_concurrency.cc；坏帧/环满/单次崩溃见
 //          test_shm_fault.cc 与 test_shm_zero_copy_path.cc。
-//
-// 已知问题（本次只记录不修）：
-//   - ShmServerZc 的每客户端 shm 段与两个 eventfd 直到服务器对象析构才释放，
-//     next_id 单调递增 ⇒ `max_clients` 是累计会话上限而非并发上限。
-//   - ShmChannel::recv_fd() 不检查 recvmsg 返回值 / CMSG_FIRSTHDR：服务端在
-//     超限时 accept 后立即 close，客户端直连会解引用空 cmsg。因此「第 M+1 个
-//     会话被拒」用原始 AF_UNIX socket 探针验证，不走 ShmClientZc。
 
 #include <gtest/gtest.h>
 #include <atomic>
@@ -128,14 +125,15 @@ namespace
         long rss_kb = -1;
     };
 
-    Sample sample_now()
+    Sample sample_pid(pid_t pid)
     {
         Sample s;
-        const int entries = count_dir_entries("/proc/self/fd");
+        const std::string base = "/proc/" + std::to_string(static_cast<long>(pid));
+        const int entries = count_dir_entries((base + "/fd").c_str());
         if (entries >= 2)
             s.fds = entries - 2; // . 与 ..
 
-        FILE *f = std::fopen("/proc/self/status", "r");
+        FILE *f = std::fopen((base + "/status").c_str(), "r");
         if (!f)
             return s;
         char line[256];
@@ -149,6 +147,8 @@ namespace
         std::fclose(f);
         return s;
     }
+
+    Sample sample_now() { return sample_pid(::getpid()); }
 
     // 已 join 的线程偶尔还会在 /proc 里多算一个（ASan 下实测约 0.2%），这是
     // 内核任务回收的瞬时抖动，不是泄漏。稳态基线取窗口内的最小值，终值比较
@@ -182,6 +182,37 @@ namespace
         }
         return s;
     }
+
+    // 其他进程（helper 服务端）的同一套稳定基线 / 有界回落取法
+    Sample sample_pid_stable(pid_t pid, int iterations = 10, int gap_ms = 20)
+    {
+        Sample best = sample_pid(pid);
+        for (int i = 0; i < iterations; ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
+            const Sample t = sample_pid(pid);
+            if (t.fds >= 0 && (best.fds < 0 || t.fds < best.fds))
+                best.fds = t.fds;
+            if (t.threads >= 0 && (best.threads < 0 || t.threads < best.threads))
+                best.threads = t.threads;
+        }
+        return best;
+    }
+
+    Sample sample_pid_settled(pid_t pid, const Sample &baseline, int timeout_ms = 500)
+    {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms);
+        Sample s = sample_pid(pid);
+        while ((s.fds != baseline.fds || s.threads != baseline.threads) &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            s = sample_pid(pid);
+        }
+        return s;
+    }
+
 
     // prefix 不带前导斜杠，与 ShmServerZc 的 shm 命名一致
     bool has_shm_prefix(const char *name, const std::string &head)
@@ -222,6 +253,21 @@ namespace
         closedir(d);
         for (const auto &name : names)
             shm_unlink(("/" + name).c_str());
+    }
+
+    // 等服务端回收（段 unlink 由 worker 线程异步完成），返回最后观察到的数量。
+    // 超时说明回收没发生，调用方按失败处理。
+    int wait_segment_count(const std::string &prefix, int expected, int timeout_ms = 3000)
+    {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms);
+        int n = count_shm_segments(prefix);
+        while (n != expected && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            n = count_shm_segments(prefix);
+        }
+        return n;
     }
 
     // 共享一个 ShmClientZc 的 echo 客户端：handler 按 rid 唤醒等待方；
@@ -537,6 +583,9 @@ namespace
             return WIFSIGNALED(_status) && WTERMSIG(_status) == sig;
         }
 
+        // 运行中的 helper pid（用于 /proc 资源采样）；尚未 spawn / 已收尸时为 -1
+        pid_t pid() const { return _pid; }
+
         std::string diag() const
         {
             if (!_exited)
@@ -553,8 +602,8 @@ namespace
         bool _exited = false;
     };
 
-    // 服务端超限时 accept 后立即 close；客户端 recv 返回 0。不能用
-    // ShmClientZc 直连（recv_fd 不检查空 cmsg，会解引用空指针）。
+    // 服务端在并发上限时 accept 后立即 close；原始 socket 直接观察 EOF
+    // （不依赖 ShmClient 的握手失败路径）。期望 recv 返回 0。
     int raw_reject_probe(const std::string &notify)
     {
         const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -580,127 +629,119 @@ namespace
 }
 #endif // LCZ_SHM_SOAK_HELPER
 
-// 2. 高频 client connect/disconnect
-TEST(ShmSoakTest, ClientChurnLeavesNoClientSideResidue)
+// 2. 高频 client connect/disconnect：同一个服务端，累计会话数远超 max_clients
+TEST(ShmSoakTest, ClientChurnReclaimsSessions)
 {
 #ifdef LCZ_SHM_SOAK_HELPER
     const std::string prefix = "lcz_soak_churn_" + pid_suffix();
     unlink_shm_prefix(prefix);
 
-    constexpr int kMaxClients = 8;
+    constexpr int kMaxClients = 4;
     constexpr size_t kRing = 8 * 1024;
 
-    // 阶段 A：固化累计会话上限与段数增长（先起 helper，再建 client）
+    const std::string notify = "/tmp/lcz_soak_churn_notify_" + pid_suffix();
+    unlink(notify.c_str());
+    HelperProcess helper;
+    ASSERT_TRUE(helper.spawn(notify, prefix, kRing, kRing, kMaxClients));
+    ASSERT_TRUE(helper.wait_listening(5000)) << helper.diag();
+    const pid_t helper_pid = helper.pid();
+    ASSERT_GT(helper_pid, 0);
+
+    // steady 会话贯穿整个用例：证明回收别的会话不影响仍在用的会话
+    FlatEchoClient steady(notify);
+    ASSERT_TRUE(steady.connect()) << "steady client connect failed";
+    const std::vector<uint8_t> payload = make_payload(9, 1, 64);
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(steady.echo("steady-initial", payload, out));
+    ASSERT_EQ(out, payload);
+
+    // (a) max_clients 是并发上限：占满所有槽位后，下一个连接被立即关闭
+    std::vector<std::unique_ptr<FlatEchoClient>> fillers;
+    for (int i = 1; i < kMaxClients; ++i)
     {
-        const std::string notify =
-            "/tmp/lcz_soak_churn_notify_" + pid_suffix() + "_a";
-        unlink(notify.c_str());
-        HelperProcess helper;
-        ASSERT_TRUE(helper.spawn(notify, prefix, kRing, kRing, kMaxClients));
-        ASSERT_TRUE(helper.wait_listening(5000)) << helper.diag();
-
-        FlatEchoClient steady(notify);
-        ASSERT_TRUE(steady.connect()) << "steady client connect failed";
-        const std::vector<uint8_t> payload = make_payload(9, 1, 64);
-        std::vector<uint8_t> out;
-        ASSERT_TRUE(steady.echo("steady-initial", payload, out));
+        auto c = std::make_unique<FlatEchoClient>(notify);
+        ASSERT_TRUE(c->connect()) << "filler session " << i;
+        ASSERT_TRUE(c->echo(make_id(10, static_cast<uint64_t>(i)), payload, out));
         ASSERT_EQ(out, payload);
-        ASSERT_EQ(count_shm_segments(prefix), 1);
-
-        // 会话 1..kMaxClients-1：每次短命 client 的段都留在服务端
-        for (int i = 1; i < kMaxClients; ++i)
-        {
-            {
-                FlatEchoClient churn(notify);
-                ASSERT_TRUE(churn.connect()) << "churn session " << i;
-                std::vector<uint8_t> churn_out;
-                ASSERT_TRUE(churn.echo(make_id(10, i), payload, churn_out));
-                ASSERT_EQ(churn_out, payload);
-                churn.shutdown();
-            }
-            EXPECT_EQ(count_shm_segments(prefix), 1 + i)
-                << "server keeps one segment per session until destruction";
-            // 一个 client 的生命周期不能影响另一个
-            ASSERT_TRUE(steady.echo(make_id(11, i), payload, out));
-            ASSERT_EQ(out, payload);
-        }
-
-        // 第 kMaxClients+1 个连接：原始 socket 探针，期望立即 EOF
-        EXPECT_EQ(raw_reject_probe(notify), 0)
-            << "connection beyond max_clients should be closed immediately";
-
-        // 被拒的连接不占用槽位，steady 仍可用，段数不变
-        ASSERT_TRUE(steady.echo("steady-after-reject", payload, out));
-        ASSERT_EQ(out, payload);
-        EXPECT_EQ(count_shm_segments(prefix), kMaxClients);
-
-        steady.shutdown();
-        ASSERT_TRUE(helper.kill_and_reap());
-        unlink(notify.c_str());
-        unlink_shm_prefix(prefix);
-        EXPECT_EQ(count_shm_segments(prefix), 0);
+        fillers.push_back(std::move(c));
     }
+    ASSERT_EQ(wait_segment_count(prefix, kMaxClients), kMaxClients);
+    EXPECT_EQ(raw_reject_probe(notify), 0)
+        << "connection beyond concurrent max_clients should be closed immediately";
 
-    // 阶段 B：按 cycle 回收 helper，跑高频翻台到时长截止。
-    // 单个 helper 跑不到小时级（累计上限 + /dev/shm 容量），所以每 cycle
-    // 杀一次并清段，下一 cycle 从零开始。
-    const int cycle = 128;
+    // (b) 释放一个槽位：段被 unlink、编号复用，新连接立刻能接入
+    fillers.pop_back(); // 析构即 shutdown
+    EXPECT_EQ(wait_segment_count(prefix, kMaxClients - 1), kMaxClients - 1)
+        << "server did not reclaim the disconnected session's segment";
+    {
+        auto c = std::make_unique<FlatEchoClient>(notify);
+        ASSERT_TRUE(c->connect()) << "slot was not released after disconnect";
+        ASSERT_TRUE(c->echo("reuse-slot", payload, out));
+        ASSERT_EQ(out, payload);
+        fillers.push_back(std::move(c));
+    }
+    ASSERT_EQ(wait_segment_count(prefix, kMaxClients), kMaxClients);
+    EXPECT_EQ(raw_reject_probe(notify), 0);
+
+    // 收掉填充会话，只留 steady，取服务端与测试进程的资源基线
+    fillers.clear();
+    ASSERT_EQ(wait_segment_count(prefix, 1), 1) << "filler sessions not reclaimed";
+    const Sample helper_base = sample_pid_stable(helper_pid);
+    const Sample client_base = sample_stable();
+
+    // (c) 高频翻台：同一个服务端上累计会话数远超 max_clients
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::seconds(soak_seconds());
-    int rounds = 0;
-    int sessions = 0;
-    int seq = 0;
+    long sessions = 0;
+    long next_resource_check = 8;
     do
     {
-        const std::string notify = "/tmp/lcz_soak_churn_notify_" + pid_suffix() +
-                                   "_b" + std::to_string(++seq);
-        unlink(notify.c_str());
-        HelperProcess helper;
-        ASSERT_TRUE(helper.spawn(notify, prefix, kRing, kRing, cycle + 2));
-        ASSERT_TRUE(helper.wait_listening(5000)) << helper.diag();
-
-        FlatEchoClient steady(notify);
-        ASSERT_TRUE(steady.connect()) << "cycle " << seq << ": steady connect failed";
-        const std::vector<uint8_t> payload = make_payload(7, 1, 64);
-        std::vector<uint8_t> out;
-        ASSERT_TRUE(steady.echo("steady-cycle", payload, out));
-        ASSERT_EQ(out, payload);
-        ASSERT_EQ(count_shm_segments(prefix), 1);
-        const Sample baseline = sample_stable();
-
-        for (int i = 0;
-             i < cycle &&
-             (std::chrono::steady_clock::now() < deadline || sessions < 8);
-             ++i)
         {
-            {
-                FlatEchoClient churn(notify);
-                ASSERT_TRUE(churn.connect()) << "cycle " << seq << " session " << i;
-                std::vector<uint8_t> churn_out;
-                ASSERT_TRUE(churn.echo(make_id(20, i), payload, churn_out));
-                ASSERT_EQ(churn_out, payload);
-                churn.shutdown();
-            }
-            ++sessions;
-            ASSERT_TRUE(steady.echo(make_id(21, i), payload, out));
-            ASSERT_EQ(out, payload);
-            EXPECT_EQ(count_shm_segments(prefix), 2 + i);
-            // 测试进程只含 client 侧：每次 shutdown 后必须回到基线
-            const Sample now = sample_settled(baseline);
-            EXPECT_EQ(now.fds, baseline.fds) << "cycle " << seq << " session " << i;
-            EXPECT_EQ(now.threads, baseline.threads) << "cycle " << seq << " session " << i;
+            FlatEchoClient churn(notify);
+            ASSERT_TRUE(churn.connect()) << "churn session " << sessions;
+            const std::vector<uint8_t> p =
+                make_payload(20, static_cast<uint64_t>(sessions), 64);
+            std::vector<uint8_t> churn_out;
+            ASSERT_TRUE(churn.echo(make_id(20, static_cast<uint64_t>(sessions)), p, churn_out));
+            ASSERT_EQ(churn_out, p);
+            churn.shutdown();
         }
+        ++sessions;
 
-        steady.shutdown();
-        ASSERT_TRUE(helper.kill_and_reap());
-        unlink(notify.c_str());
-        unlink_shm_prefix(prefix);
-        ASSERT_EQ(count_shm_segments(prefix), 0);
-        ++rounds;
-    } while (std::chrono::steady_clock::now() < deadline);
+        // 每次断连后段数必须回到只有 steady 的 1 个
+        EXPECT_EQ(wait_segment_count(prefix, 1), 1)
+            << "session " << sessions << ": segment not reclaimed";
+        EXPECT_LE(count_shm_segments(prefix), kMaxClients)
+            << "session " << sessions << ": segments exceed concurrent cap";
 
-    EXPECT_GE(rounds, 1);
-    EXPECT_GE(sessions, 8);
+        // steady 会话必须不受影响
+        ASSERT_TRUE(steady.echo(make_id(21, static_cast<uint64_t>(sessions)), payload, out));
+        ASSERT_EQ(out, payload);
+
+        if (sessions >= next_resource_check)
+        {
+            const Sample h = sample_pid_settled(helper_pid, helper_base);
+            EXPECT_EQ(h.fds, helper_base.fds)
+                << "session " << sessions << ": helper fd leak";
+            EXPECT_EQ(h.threads, helper_base.threads)
+                << "session " << sessions << ": helper thread leak";
+            const Sample c = sample_settled(client_base);
+            EXPECT_EQ(c.fds, client_base.fds)
+                << "session " << sessions << ": client-side fd leak";
+            EXPECT_EQ(c.threads, client_base.threads)
+                << "session " << sessions << ": client-side thread leak";
+            next_resource_check += 16;
+        }
+    } while (std::chrono::steady_clock::now() < deadline || sessions < 8 * kMaxClients);
+
+    EXPECT_GE(sessions, 8 * kMaxClients)
+        << "total sessions must far exceed max_clients";
+
+    steady.shutdown();
+    ASSERT_TRUE(helper.kill_and_reap());
+    unlink(notify.c_str());
+    unlink_shm_prefix(prefix);
+    EXPECT_EQ(count_shm_segments(prefix), 0);
 #else
     GTEST_SKIP() << "soak helper not configured at build time";
 #endif

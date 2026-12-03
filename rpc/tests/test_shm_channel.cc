@@ -609,7 +609,8 @@ TEST_F(ShmChannelTest, ServerDrainsWithoutNotify) {
     int req_fd = -1, resp_fd = -1;
     std::string shm_name;
     ASSERT_TRUE(ShmChannel::handshake_client(conn_fd, req_fd, resp_fd, shm_name));
-    close(conn_fd);
+    // conn_fd 保持打开：它是会话存活通道，关闭会让 Server 立刻回收本会话
+    // （本用例要验证的是「通知丢失时靠 500ms 超时兜底」，会话必须活着）。
 
     ShmChannel ch;
     ASSERT_TRUE(ch.open(shm_name));
@@ -638,6 +639,7 @@ TEST_F(ShmChannelTest, ServerDrainsWithoutNotify) {
     ch.destroy();
     server.stop();
     server_thread.join();
+    close(conn_fd);
 }
 
 // 背压：ring 满时有界等待，而不是空转 3 次立即失败
@@ -1227,7 +1229,7 @@ TEST_F(ShmChannelTest, ProtoServerDrainsWithoutNotify) {
     int req_fd = -1, resp_fd = -1;
     std::string shm_name;
     ASSERT_TRUE(ShmChannel::handshake_client(conn_fd, req_fd, resp_fd, shm_name));
-    close(conn_fd);
+    // conn_fd 保持打开：关闭它会让 Server 立刻回收本会话（存活通道）
 
     ShmChannel ch;
     ASSERT_TRUE(ch.open(shm_name));
@@ -1252,6 +1254,7 @@ TEST_F(ShmChannelTest, ProtoServerDrainsWithoutNotify) {
     server.stop(); // 先停 worker（stop 内 join），再销毁本端通道
     server_thread.join();
     ch.destroy();
+    close(conn_fd); // 存活通道最后关闭
     unlink(notify_path.c_str());
 }
 

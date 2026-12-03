@@ -624,6 +624,10 @@ namespace lcz_rpc
         {
             LCZ_DEBUG("shm_unlink %s", _name.c_str());
             shm_unlink(_name.c_str());
+            // 名字可能被服务端下一个会话复用：清掉创建者标记，避免
+            // 析构函数（~ShmChannel 会再调一次 destroy）把新会话的段 unlink 掉。
+            _is_creator = false;
+            _name.clear();
         }
         // 4. 关闭 eventfd：handshake/setup_notify/set_* 传入后归 ShmChannel 所有
         if (_req_notify_fd >= 0)
@@ -637,6 +641,14 @@ namespace lcz_rpc
             LCZ_DEBUG("close resp_notify_fd=%d", _resp_notify_fd);
             close(_resp_notify_fd);
             _resp_notify_fd = -1;
+        }
+        // 4b. 会话存活连接（多客户端模式）：由本端关闭，Server 侧 epoll 看到
+        // HUP 后回收该会话的段与全部 fd
+        if (_peer_fd >= 0)
+        {
+            LCZ_DEBUG("close peer_fd=%d", _peer_fd);
+            close(_peer_fd);
+            _peer_fd = -1;
         }
         // 5. 清空指针，防止悬挂引用；未释放的读视图随映射一起失效
         _ctrl = nullptr;
@@ -666,12 +678,36 @@ namespace lcz_rpc
         return errno != ESRCH; // EPERM 等说明进程还在，只是没权限发信号
     }
 
+    // 会话存活连接：对端进程退出/主动关闭 socket 时 recv 返回 0（有序关闭）
+    // 或 ECONNRESET 等错误。eventfd 不提供这类语义——两侧 fd 指向同一内核
+    // 对象，一方关闭不影响另一方。
+    bool ShmChannel::peer_socket_closed(int fd)
+    {
+        if (fd < 0)
+            return false;
+        char buf[64];
+        for (;;)
+        {
+            ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n > 0)
+                continue; // 控制连接上本不应有数据；丢弃后继续排空
+            if (n == 0)
+                return true;
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return false;
+            return true;
+        }
+    }
+
     // SCM_RIGHTS 工具函数：跨进程传递文件描述符
     // 内核做的事：在目标进程的 fd 表中创建新条目，指向同一个 struct file
     // 所以两个进程里的 fd 编号可以不同，但它们指向同一个 eventfd 内核对象
 
-    // 通过 Unix 域 socket 连接发送一个 fd 给对端进程
-    static void send_fd(int conn_fd, int fd_to_send)
+    // 通过 Unix 域 socket 连接发送一个 fd 给对端进程。
+    // 返回 false 表示发送失败（对端已关闭等），调用方必须按握手失败处理。
+    static bool send_fd(int conn_fd, int fd_to_send)
     {
         LCZ_DEBUG("send_fd: conn_fd=%d fd_to_send=%d", conn_fd, fd_to_send);
 
@@ -697,12 +733,15 @@ namespace lcz_rpc
         cmsg->cmsg_len   = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
 
-        ssize_t sent = sendmsg(conn_fd, &msg, 0);
+        const ssize_t sent = sendmsg(conn_fd, &msg, MSG_NOSIGNAL);
         LCZ_DEBUG("send_fd: sendmsg returned %zd", sent);
         // 发送方可以关闭 fd——对端已在内核拿到新 fd，指向同一对象
+        return sent == 1;
     }
 
-    // 从 Unix 域 socket 连接接收对端发来的 fd
+    // 从 Unix 域 socket 连接接收对端发来的 fd。
+    // 返回 -1 表示对端关闭 / 无控制消息（旧实现不检查 recvmsg 返回值与
+    // CMSG_FIRSTHDR，服务端拒绝连接时会对空指针 memcpy 而崩溃）。
     static int recv_fd(int conn_fd)
     {
         LCZ_DEBUG("recv_fd: conn_fd=%d", conn_fd);
@@ -722,10 +761,22 @@ namespace lcz_rpc
         msg.msg_control    = &cbuf;
         msg.msg_controllen = sizeof(cbuf);
 
-        ssize_t recvd = recvmsg(conn_fd, &msg, 0);
+        const ssize_t recvd = recvmsg(conn_fd, &msg, 0);
         LCZ_DEBUG("recv_fd: recvmsg returned %zd", recvd);
-        int fd;
-        memcpy(&fd, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof(int));
+        if (recvd <= 0)
+        {
+            LCZ_ERROR("recv_fd: recvmsg failed/fd exchange eof, errno=%d", errno);
+            return -1;
+        }
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+            cmsg->cmsg_len < CMSG_LEN(sizeof(int)))
+        {
+            LCZ_ERROR("recv_fd: no fd in cmsg (controllen=%zu)", msg.msg_controllen);
+            return -1;
+        }
+        int fd = -1;
+        memcpy(&fd, CMSG_DATA(cmsg), sizeof(int));
         LCZ_DEBUG("recv_fd: received fd=%d", fd);
         return fd;
     }
@@ -852,6 +903,7 @@ namespace lcz_rpc
 
     // 多客户端握手（Server 端）
     // 在已 accept 的 conn_fd 上：创建 req eventfd → 发给 client → 发 SHM 名字 → 收 resp eventfd
+    // 握手完成后 conn_fd 不关闭：它作为会话存活通道交给 ShmChannel::set_peer_fd。
     bool ShmChannel::handshake_server(int conn_fd, int &req_fd, int &resp_fd,
                                       const std::string &shm_name)
     {
@@ -865,7 +917,11 @@ namespace lcz_rpc
         }
 
         // 2. 发 req_fd 给 client
-        send_fd(conn_fd, req_fd);
+        if (!send_fd(conn_fd, req_fd)) {
+            LCZ_ERROR("handshake_server: send req_fd failed");
+            close(req_fd); req_fd = -1;
+            return false;
+        }
         LCZ_DEBUG("handshake_server: sent req_fd=%d", req_fd);
 
         // 3. 发 SHM 名字（4B 长度 + 字符串）
@@ -873,16 +929,21 @@ namespace lcz_rpc
         uint32_t name_len_net = htonl(name_len);
         if (::write(conn_fd, &name_len_net, 4) != 4) {
             LCZ_ERROR("handshake_server: write name_len failed");
-            close(req_fd); return false;
+            close(req_fd); req_fd = -1; return false;
         }
         if (::write(conn_fd, shm_name.data(), name_len) != static_cast<ssize_t>(name_len)) {
             LCZ_ERROR("handshake_server: write name failed");
-            close(req_fd); return false;
+            close(req_fd); req_fd = -1; return false;
         }
         LCZ_DEBUG("handshake_server: sent shm_name=%s", shm_name.c_str());
 
-        // 4. 收 client 的 resp eventfd
+        // 4. 收 client 的 resp eventfd（client 提前退出时返回 -1）
         resp_fd = recv_fd(conn_fd);
+        if (resp_fd < 0) {
+            LCZ_ERROR("handshake_server: recv resp_fd failed");
+            close(req_fd); req_fd = -1;
+            return false;
+        }
         LCZ_DEBUG("handshake_server: received resp_fd=%d", resp_fd);
 
         return true;
@@ -890,25 +951,38 @@ namespace lcz_rpc
 
     // 多客户端握手（Client 端）
     // 在已 connect 的 conn_fd 上：收 req eventfd → 收 SHM 名字 → 创建 resp eventfd → 发给 server
+    // 握手完成后 conn_fd 不关闭：它作为会话存活通道交给 ShmChannel::set_peer_fd。
     bool ShmChannel::handshake_client(int conn_fd, int &req_fd, int &resp_fd,
                                       std::string &shm_name)
     {
         LCZ_DEBUG("handshake_client: conn_fd=%d", conn_fd);
 
-        // 1. 收 server 的 req eventfd
+        // 1. 收 server 的 req eventfd（并发会话已满时服务端会立即 close：
+        //    recv_fd 必须按失败处理，不能对空 cmsg 解引用）
         req_fd = recv_fd(conn_fd);
+        if (req_fd < 0) {
+            LCZ_ERROR("handshake_client: recv req_fd failed (server busy/rejected?)");
+            return false;
+        }
         LCZ_DEBUG("handshake_client: received req_fd=%d", req_fd);
 
         // 2. 收 SHM 名字
         uint32_t name_len_net = 0;
         if (::read(conn_fd, &name_len_net, 4) != 4) {
             LCZ_ERROR("handshake_client: read name_len failed");
+            close(req_fd); req_fd = -1;
             return false;
         }
         uint32_t name_len = ntohl(name_len_net);
+        if (name_len == 0 || name_len > 1024) {
+            LCZ_ERROR("handshake_client: invalid shm name length %u", name_len);
+            close(req_fd); req_fd = -1;
+            return false;
+        }
         shm_name.resize(name_len);
         if (::read(conn_fd, &shm_name[0], name_len) != static_cast<ssize_t>(name_len)) {
             LCZ_ERROR("handshake_client: read name failed");
+            close(req_fd); req_fd = -1;
             return false;
         }
         LCZ_DEBUG("handshake_client: received shm_name=%s", shm_name.c_str());
@@ -917,11 +991,17 @@ namespace lcz_rpc
         resp_fd = eventfd(0, EFD_NONBLOCK | EFD_SEMAPHORE);
         if (resp_fd < 0) {
             LCZ_ERROR("handshake_client: eventfd failed errno=%d", errno);
+            close(req_fd); req_fd = -1;
             return false;
         }
 
         // 4. 发 resp_fd 给 server
-        send_fd(conn_fd, resp_fd);
+        if (!send_fd(conn_fd, resp_fd)) {
+            LCZ_ERROR("handshake_client: send resp_fd failed");
+            close(req_fd); close(resp_fd);
+            req_fd = resp_fd = -1;
+            return false;
+        }
         LCZ_DEBUG("handshake_client: sent resp_fd=%d", resp_fd);
 
         return true;

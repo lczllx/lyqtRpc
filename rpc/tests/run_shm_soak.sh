@@ -40,7 +40,7 @@ GUARD=$((PER_TEST * 4 + 120))
 
 TESTS=(
     "ShmSoakTest.FlatRingWrapsUnderSustainedTraffic"
-    "ShmSoakTest.ClientChurnLeavesNoClientSideResidue"
+    "ShmSoakTest.ClientChurnReclaimsSessions"
     "ShmSoakTest.ServerRestartReclaimsSegments"
 )
 

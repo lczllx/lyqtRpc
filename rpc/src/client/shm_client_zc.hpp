@@ -63,15 +63,20 @@ namespace lcz_rpc
                 close(conn_fd);
                 return;
             }
-            close(conn_fd);
+            // conn_fd 不关闭：它是会话存活通道，服务端靠它感知本客户端退出
+            // （shutdown/destroy 时关闭），并由 set_peer_fd 接管所有权。
 
             if (!_channel.open(_shm_name))
             {
                 LCZ_ERROR("[ShmClientZc] open %s failed", _shm_name.c_str());
+                close(req_fd);
+                close(resp_fd);
+                close(conn_fd);
                 return;
             }
             _channel.set_req_notify_fd(req_fd);
             _channel.set_resp_notify_fd(resp_fd);
+            _channel.set_peer_fd(conn_fd);
 
             auto conn = std::make_shared<ShmConnection>();
             conn->setName("shm_client_zc_" + _shm_name);
@@ -234,10 +239,13 @@ namespace lcz_rpc
         void shutdown() override
         {
             _worker.request_stop();
+            // 响应线程阻塞在 500ms 的 epoll_wait 上；写一次自己的 eventfd 让它
+            // 立刻醒来看 stop 标志，避免每次 shutdown 最坏多等 500ms。
+            _channel.notify_resp();
             if (_worker.joinable())
                 _worker.join();
             if (_conn) _conn->markDead();
-            _channel.destroy();
+            _channel.destroy(); // 关闭 eventfd / 段映射，并关闭会话存活 socket
         }
 
         BaseConnection::ptr connection() override { return _conn; }

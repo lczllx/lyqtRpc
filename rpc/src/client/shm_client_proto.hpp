@@ -58,14 +58,18 @@ namespace lcz_rpc
                 close(conn_fd);
                 return;
             }
-            close(conn_fd);
+            // conn_fd 不关闭：会话存活通道，服务端靠它感知本客户端退出
             if (!_channel.open(_shm_name))
             {
                 LCZ_ERROR("[ShmClientProto] open failed");
+                close(req_fd);
+                close(resp_fd);
+                close(conn_fd);
                 return;
             }
             _channel.set_req_notify_fd(req_fd);
             _channel.set_resp_notify_fd(resp_fd);
+            _channel.set_peer_fd(conn_fd);
 
             auto conn = std::make_shared<ShmConnection>();
             conn->setName("shm_client_proto_" + _shm_name);
@@ -148,10 +152,12 @@ namespace lcz_rpc
         void shutdown() override
         {
             _worker.request_stop();
+            // 唤醒阻塞在 epoll_wait 上的响应线程，避免每次 shutdown 最坏多等 500ms
+            _channel.notify_resp();
             if (_worker.joinable())
                 _worker.join();
             if (_conn) _conn->markDead();
-            _channel.destroy();
+            _channel.destroy(); // 关闭 eventfd / 段映射 / 会话存活 socket
         }
         BaseConnection::ptr connection() override { return _conn; }
         bool connected() override { return _channel.is_open() && _conn && _conn->connected(); }

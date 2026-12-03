@@ -20,6 +20,7 @@
 #include <memory>
 #include <unordered_map>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <vector>
 
@@ -84,14 +85,18 @@ namespace lcz_rpc
                                 snapshot.push_back(e);
                     }
                     for (auto &e : snapshot)
-                        drain_requests(e); });
+                    {
+                        if (e->state.load() == ClientState::kDead)
+                            continue;
+                        drain_requests(e);
+                    } });
             }
 
             _running = true;
             LCZ_INFO("[ShmServerProto] listening on %s, workers=%d", _notify_path.c_str(), _worker_count);
 
             // accept + 分发给 worker EventLoop
-            int next_id = 0, round_robin = 0;
+            int round_robin = 0;
             while (_running)
             {
                 int conn_fd = accept(listen_fd, nullptr, nullptr);
@@ -101,36 +106,50 @@ namespace lcz_rpc
                         break;
                     continue;
                 }
-                if (next_id >= _max_clients)
+                // max_clients 是并发会话上限：槽位在会话回收后才释放，编号可复用
+                const int slot = acquire_slot();
+                if (slot < 0)
                 {
+                    LCZ_ERROR("[ShmServerProto] concurrent sessions reached (%d), rejecting", _max_clients);
                     close(conn_fd);
                     continue;
                 }
 
-                std::string shm_name = _shm_prefix + "_" + std::to_string(next_id++);
+                std::string shm_name = _shm_prefix + "_" + std::to_string(slot);
                 auto entry = std::make_shared<ClientEntry>();
+                entry->slot = slot;
                 if (!entry->channel.create(shm_name, _req_size, _resp_size))
                 {
+                    LCZ_ERROR("[ShmServerProto] create %s failed", shm_name.c_str());
                     close(conn_fd);
+                    release_slot(slot);
                     continue;
                 }
                 int req_fd = -1, resp_fd = -1;
                 if (!ShmChannel::handshake_server(conn_fd, req_fd, resp_fd, shm_name))
                 {
+                    LCZ_ERROR("[ShmServerProto] handshake %s failed", shm_name.c_str());
                     entry->channel.destroy();
                     close(conn_fd);
+                    release_slot(slot);
                     continue;
                 }
-                close(conn_fd);
+                // conn_fd 不关闭：它是会话存活通道，worker EventLoop 监听可读/HUP，
+                // 客户端退出/关闭 socket 时回收本会话的段与全部 fd（见 reclaim_client）
+                entry->peer_fd = conn_fd;
+                entry->channel.set_peer_fd(conn_fd);
                 entry->channel.set_req_notify_fd(req_fd);
                 entry->channel.set_resp_notify_fd(resp_fd);
 
                 auto conn = std::make_shared<ShmConnection>();
-                conn->setName("shm_server_proto_" + std::to_string(next_id - 1));
+                conn->setName("shm_server_proto_" + std::to_string(slot));
                 conn->setSender([weak_entry = std::weak_ptr<ClientEntry>(entry)](const BaseMessage::ptr &msg)
                                 {
                 auto entry = weak_entry.lock();
                 if (!entry) return false; // 连接已销毁，通道句柄失效，丢弃响应
+                // 与 reclaim_client 互斥：段被 munmap 后不能再有任何线程写 ring
+                std::shared_lock<std::shared_mutex> life(entry->life_mtx);
+                if (entry->state.load() != ClientState::kActive) return false;
                 auto resp = std::dynamic_pointer_cast<ProtoRpcResponse>(msg);
                 if (!resp) return false;
                 auto res = entry->channel.reserve_response(resp->byteSize());
@@ -144,6 +163,7 @@ namespace lcz_rpc
                 // commit 发布成功后已通知一次，调用方不再补 notify
                 return true; });
                 entry->conn = conn;
+                entry->state.store(ClientState::kActive);
                 if (_cb_connection)
                     _cb_connection(conn);
 
@@ -154,19 +174,38 @@ namespace lcz_rpc
                 auto ch = std::make_unique<Channel>(workerLoop, req_fd);
                 ch->SetReadCallback([this, entry, req_fd]()
                                     {
+                if (entry->state.load() != ClientState::kActive)
+                    return;
                 uint64_t val; (void)::read(req_fd, &val, sizeof(val));
                 drain_requests(entry); });
                 auto *ch_raw = ch.get();
                 workerLoop->RunInLoop([ch_raw]()
                                       { ch_raw->EnableRead(); });
 
+                // 会话存活通道：客户端从不在这条连接上写数据，任何事件都意味着对端
+                // 退出（EOF/HUP/错误）；回收在 loop 任务里执行，不在 Channel 回调栈内
+                // 析构 Channel（Connection::Release 的同一教训）。
+                auto peer_ch = std::make_unique<Channel>(workerLoop, conn_fd);
+                auto on_peer_event = [this, workerLoop, entry, conn_fd]()
+                {
+                    (void)ShmChannel::peer_socket_closed(conn_fd); // 排空意外数据
+                    schedule_reclaim(workerLoop, entry);
+                };
+                peer_ch->SetReadCallback(on_peer_event);
+                peer_ch->SetCloseCallback(on_peer_event);
+                peer_ch->SetErrorCallback(on_peer_event);
+                auto *peer_raw = peer_ch.get();
+                workerLoop->RunInLoop([peer_raw]()
+                                      { peer_raw->EnableRead(); });
+
                 {
                     std::lock_guard<std::mutex> lk(_mtx);
                     _clients.push_back(entry);
                     _channels.push_back({workerLoop, std::move(ch)});
+                    _channels.push_back({workerLoop, std::move(peer_ch)});
                 }
-                LCZ_INFO("[ShmServerProto] client %d -> worker %d, shm=%s",
-                         next_id - 1, wid, shm_name.c_str());
+                LCZ_INFO("[ShmServerProto] client slot=%d -> worker %d, shm=%s",
+                         slot, wid, shm_name.c_str());
             }
 
             close_listen_fd(false);
@@ -217,12 +256,99 @@ namespace lcz_rpc
         }
 
     private:
+        enum class ClientState
+        {
+            kConnecting, // 握手完成前
+            kActive,     // 会话可用
+            kDead        // 已判定回收（段可能还未 unlink，等 loop 任务执行）
+        };
+
         struct ClientEntry
         {
             ShmChannel channel;
             ShmConnection::ptr conn;
             int worker_id = -1;
+            int slot = -1;    // max_clients 并发槽位，回收后归还
+            int peer_fd = -1; // 会话存活通道（握手用的 AF_UNIX 连接）
+            std::atomic<ClientState> state{ClientState::kConnecting};
+            // 响应发送与回收互斥：段被 munmap 后不能再有线程写 ring
+            std::shared_mutex life_mtx;
         };
+
+        // 并发槽位分配：编号复用，回收后归还；accept 线程与各 EventLoop 共享
+        int acquire_slot()
+        {
+            std::lock_guard<std::mutex> lk(_slot_mtx);
+            if (!_free_slots.empty())
+            {
+                int s = _free_slots.back();
+                _free_slots.pop_back();
+                return s;
+            }
+            if (_next_slot >= _max_clients)
+                return -1;
+            return _next_slot++;
+        }
+        void release_slot(int slot)
+        {
+            std::lock_guard<std::mutex> lk(_slot_mtx);
+            _free_slots.push_back(slot);
+        }
+
+        // Channel 回调栈内不能析构 Channel：先置死（发送方立刻停写），
+        // 把摘除/销毁投递给所属 loop，在回调返回后执行。
+        void schedule_reclaim(EventLoop *loop, const std::shared_ptr<ClientEntry> &entry)
+        {
+            ClientState expected = ClientState::kActive;
+            if (!entry->state.compare_exchange_strong(expected, ClientState::kDead))
+                return; // 已判定回收（读/关闭/错误回调可能先后到达）
+            if (entry->conn)
+                entry->conn->markDead();
+            loop->TasksInLoop([this, loop, entry]()
+                              { reclaim_client(loop, entry); });
+        }
+
+        // 只在该会话所属 loop 线程执行：摘除并销毁 req/peer 两个 Channel，
+        // 关 eventfd / unlink 段 / 归还槽位
+        void reclaim_client(EventLoop *loop, const std::shared_ptr<ClientEntry> &entry)
+        {
+            const int req_fd = entry->channel.req_notify_fd();
+            const int peer_fd = entry->peer_fd;
+            std::vector<std::unique_ptr<Channel>> removed;
+            {
+                std::lock_guard<std::mutex> lk(_mtx);
+                for (auto it = _channels.begin(); it != _channels.end();)
+                {
+                    if (it->loop == loop && (it->ch->Fd() == req_fd || it->ch->Fd() == peer_fd))
+                    {
+                        it->ch->DisableAll();
+                        it->ch->Remove();
+                        removed.push_back(std::move(it->ch));
+                        it = _channels.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+                for (auto it = _clients.begin(); it != _clients.end(); ++it)
+                {
+                    if (*it == entry)
+                    {
+                        _clients.erase(it);
+                        break;
+                    }
+                }
+            }
+            removed.clear(); // Channel 析构（loop 线程、非回调栈内）
+            {
+                // 独占锁：等在途响应写完，再把段 munmap/unlink
+                std::unique_lock<std::shared_mutex> life(entry->life_mtx);
+                entry->channel.destroy();
+            }
+            release_slot(entry->slot);
+            LCZ_INFO("[ShmServerProto] session reclaimed, slot=%d", entry->slot);
+        }
 
         // stop() 与 start() 都可能关 listen fd：exchange 让 fd 只有一个关闭方
         void close_listen_fd(bool wake_accept)
@@ -265,6 +391,10 @@ namespace lcz_rpc
         std::vector<Worker> _workers;
         std::mutex _mtx;
         std::vector<std::shared_ptr<ClientEntry>> _clients;
+        // 并发槽位表（见 acquire_slot）：保护 _next_slot / _free_slots
+        std::mutex _slot_mtx;
+        std::vector<int> _free_slots;
+        int _next_slot = 0;
         // dlmuduo 的 Channel 不提供 ownerLoop()，这里显式记下所属 loop，供 stop() 按 loop 摘除
         struct ChannelEntry
         {

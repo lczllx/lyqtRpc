@@ -22,6 +22,7 @@
 #include <vector>
 #include <unordered_map>
 #include <mutex>
+#include <shared_mutex>
 
 namespace lcz_rpc
 {
@@ -97,7 +98,6 @@ namespace lcz_rpc
             LCZ_INFO("[ShmServer] listening on %s, workers=%d", _notify_path.c_str(), _worker_count);
 
             // 3. 主线程 accept 循环
-            int next_id = 0;
             int round_robin = 0;
             while (_running)
             {
@@ -109,20 +109,24 @@ namespace lcz_rpc
                     continue;  // SO_RCVTIMEO 超时，重试
                 }
 
-                if (next_id >= _max_clients)
+                // max_clients 是并发会话上限：槽位在会话回收后才释放，编号可复用
+                const int slot = acquire_slot();
+                if (slot < 0)
                 {
-                    LCZ_ERROR("[ShmServer] max clients reached (%d)", _max_clients);
+                    LCZ_ERROR("[ShmServer] concurrent sessions reached (%d), rejecting", _max_clients);
                     close(conn_fd);
                     continue;
                 }
 
-                std::string shm_name = _shm_prefix + "_" + std::to_string(next_id++);
+                std::string shm_name = _shm_prefix + "_" + std::to_string(slot);
                 auto entry = std::make_shared<ClientEntry>();
+                entry->slot = slot;
 
                 if (!entry->channel.create(shm_name, _req_size, _resp_size))
                 {
                     LCZ_ERROR("[ShmServer] create %s failed", shm_name.c_str());
                     close(conn_fd);
+                    release_slot(slot);
                     continue;
                 }
 
@@ -132,19 +136,26 @@ namespace lcz_rpc
                     LCZ_ERROR("[ShmServer] handshake %s failed", shm_name.c_str());
                     entry->channel.destroy();
                     close(conn_fd);
+                    release_slot(slot);
                     continue;
                 }
-                close(conn_fd);
+                // conn_fd 不关闭：它是会话存活通道，worker 的 epoll 监听 EPOLLHUP，
+                // 客户端退出/关闭 socket 时回收本会话的段与全部 fd（见 reclaim_client）
+                entry->peer_fd = conn_fd;
+                entry->channel.set_peer_fd(conn_fd);
 
                 entry->channel.set_req_notify_fd(req_fd);
                 entry->channel.set_resp_notify_fd(resp_fd);
 
                 auto conn = std::make_shared<ShmConnection>();
-                conn->setName("shm_server_" + std::to_string(next_id - 1));
+                conn->setName("shm_server_" + std::to_string(slot));
                 conn->setSender([weak_entry = std::weak_ptr<ClientEntry>(entry)](const BaseMessage::ptr &msg)
                                 {
                 auto entry = weak_entry.lock();
                 if (!entry) return false; // 连接已销毁，通道句柄失效，丢弃响应
+                // 与 reclaim_client 互斥：段被 munmap 后不能再有任何线程写 ring
+                std::shared_lock<std::shared_mutex> life(entry->life_mtx);
+                if (entry->state.load() != ClientState::kActive) return false;
                 std::string body = msg->serialize();
                 if (!entry->channel.write_response(body, msg->msgType()))
                 {
@@ -155,6 +166,7 @@ namespace lcz_rpc
                 // write_response 发布成功后已通知一次，调用方不再补 notify
                 return true; });
                 entry->conn = conn;
+                entry->state.store(ClientState::kActive);
 
                 if (_cb_connection)
                     _cb_connection(conn);
@@ -165,11 +177,12 @@ namespace lcz_rpc
                 {
                     std::lock_guard<std::mutex> lk(w->mtx);
                     w->clients[req_fd] = entry;
+                    w->peers[conn_fd] = entry;
                 }
                 ssize_t __attribute__((unused)) wr = ::write(w->wake_pipe[1], &req_fd, sizeof(req_fd));
 
-                LCZ_INFO("[ShmServer] client %d -> worker %d, shm=%s req_fd=%d",
-                         next_id - 1, wid, shm_name.c_str(), req_fd);
+                LCZ_INFO("[ShmServer] client slot=%d -> worker %d, shm=%s req_fd=%d",
+                         slot, wid, shm_name.c_str(), req_fd);
             }
 
             close_listen_fd(false);
@@ -211,10 +224,22 @@ namespace lcz_rpc
         }
 
     private:
+        enum class ClientState
+        {
+            kConnecting, // 握手完成前
+            kActive,     // 会话可用
+            kDead        // 已被 worker 回收（段已 unlink、fd 已关闭）
+        };
+
         struct ClientEntry
         {
             ShmChannel channel;
             ShmConnection::ptr conn;
+            int slot = -1;    // max_clients 并发槽位，回收后归还
+            int peer_fd = -1; // 会话存活通道（握手用的 AF_UNIX 连接）
+            std::atomic<ClientState> state{ClientState::kConnecting};
+            // 响应发送与回收互斥：段被 munmap 后不能再有线程写 ring
+            std::shared_mutex life_mtx;
         };
 
         struct Worker
@@ -223,8 +248,29 @@ namespace lcz_rpc
             int wake_pipe[2] = {-1, -1};
             std::jthread thread;
             std::mutex mtx;
-            std::unordered_map<int, std::shared_ptr<ClientEntry>> clients;
+            std::unordered_map<int, std::shared_ptr<ClientEntry>> clients; // req eventfd -> 会话
+            std::unordered_map<int, std::shared_ptr<ClientEntry>> peers;   // 存活 socket -> 会话
         };
+
+        // 并发槽位分配：编号复用，回收后归还；start() 与各 worker 共享
+        int acquire_slot()
+        {
+            std::lock_guard<std::mutex> lk(_slot_mtx);
+            if (!_free_slots.empty())
+            {
+                int s = _free_slots.back();
+                _free_slots.pop_back();
+                return s;
+            }
+            if (_next_slot >= _max_clients)
+                return -1;
+            return _next_slot++;
+        }
+        void release_slot(int slot)
+        {
+            std::lock_guard<std::mutex> lk(_slot_mtx);
+            _free_slots.push_back(slot);
+        }
 
         // stop() 与 start() 都可能关 listen fd：exchange 让 fd 只有一个关闭方
         void close_listen_fd(bool wake_accept)
@@ -263,6 +309,39 @@ namespace lcz_rpc
                 }
             };
 
+            // 会话回收：只由所属 worker 线程调用（其他线程不碰该 entry 的 epoll 注册）。
+            // 顺序：注销 epoll → 从两张表移除 → 标记死亡 → 关 fd/unlink 段 → 归还槽位。
+            auto reclaim_client = [&](const std::shared_ptr<ClientEntry> &entry)
+            {
+                const int req_fd = entry->channel.req_notify_fd();
+                const int peer_fd = entry->peer_fd;
+                // epoll 先摘除，避免 fd 号被复用后旧事件落到新会话上
+                if (peer_fd >= 0)
+                    epoll_ctl(w->epfd, EPOLL_CTL_DEL, peer_fd, nullptr);
+                if (req_fd >= 0)
+                    epoll_ctl(w->epfd, EPOLL_CTL_DEL, req_fd, nullptr);
+                {
+                    std::lock_guard<std::mutex> lk(w->mtx);
+                    auto pit = w->peers.find(peer_fd);
+                    if (pit == w->peers.end() || pit->second != entry)
+                        return; // 已回收，或 fd 号已复用给别的会话
+                    w->peers.erase(pit);
+                    auto cit = w->clients.find(req_fd);
+                    if (cit != w->clients.end() && cit->second == entry)
+                        w->clients.erase(cit);
+                }
+                {
+                    // 独占锁：等在途响应写完，再把段 munmap/unlink
+                    std::unique_lock<std::shared_mutex> life(entry->life_mtx);
+                    entry->state.store(ClientState::kDead);
+                    if (entry->conn)
+                        entry->conn->markDead();
+                    entry->channel.destroy();
+                }
+                release_slot(entry->slot);
+                LCZ_INFO("[ShmServer] session reclaimed, slot=%d", entry->slot);
+            };
+
             while (!token.stop_requested())
             {
                 int n = epoll_wait(w->epfd, events, MAX_EVENTS, 500);
@@ -281,7 +360,11 @@ namespace lcz_rpc
                             snapshot.push_back(kv.second);
                     }
                     for (auto &entry : snapshot)
+                    {
+                        if (entry->state.load() == ClientState::kDead)
+                            continue;
                         drain_requests(entry);
+                    }
                     continue;
                 }
 
@@ -294,22 +377,56 @@ namespace lcz_rpc
                         int new_fd;
                         while (::read(w->wake_pipe[0], &new_fd, sizeof(new_fd)) > 0)
                         {
+                            std::shared_ptr<ClientEntry> entry;
+                            {
+                                std::lock_guard<std::mutex> lk(w->mtx);
+                                auto it = w->clients.find(new_fd);
+                                if (it != w->clients.end())
+                                    entry = it->second;
+                            }
+                            if (!entry)
+                                continue;
                             struct epoll_event ev;
                             ev.events = EPOLLIN;
                             ev.data.fd = new_fd;
                             epoll_ctl(w->epfd, EPOLL_CTL_ADD, new_fd, &ev);
-                            LCZ_DEBUG("[ShmServer] worker %d added fd=%d", worker_id, new_fd);
+                            // 会话存活通道：客户端退出（进程死亡/关闭 socket）时
+                            // 这里报 EPOLLHUP/EPOLLIN(EOF)
+                            struct epoll_event pev;
+                            pev.events = EPOLLIN | EPOLLRDHUP;
+                            pev.data.fd = entry->peer_fd;
+                            epoll_ctl(w->epfd, EPOLL_CTL_ADD, entry->peer_fd, &pev);
+                            LCZ_DEBUG("[ShmServer] worker %d added fd=%d peer=%d", worker_id, new_fd,
+                                      entry->peer_fd);
                         }
                     }
                     else
                     {
+                        bool is_peer = false;
+                        std::shared_ptr<ClientEntry> peer_entry;
+                        {
+                            std::lock_guard<std::mutex> lk(w->mtx);
+                            auto pit = w->peers.find(fd);
+                            if (pit != w->peers.end())
+                            {
+                                is_peer = true;
+                                peer_entry = pit->second;
+                            }
+                        }
+                        if (is_peer)
+                        {
+                            // fd 号可能已被复用：recv 复核，仍存活的新连接（EAGAIN）不回收
+                            if (ShmChannel::peer_socket_closed(fd))
+                                reclaim_client(peer_entry);
+                            continue;
+                        }
                         auto entry = [&]() -> std::shared_ptr<ClientEntry>
                         {
                             std::lock_guard<std::mutex> lk(w->mtx);
                             auto it = w->clients.find(fd);
                             return it != w->clients.end() ? it->second : nullptr;
                         }();
-                        if (!entry)
+                        if (!entry || entry->state.load() == ClientState::kDead)
                             continue;
 
                         uint64_t val;
@@ -332,6 +449,10 @@ namespace lcz_rpc
         std::atomic<bool> _running{false};
 
         std::vector<std::unique_ptr<Worker>> _workers;
+        // 并发槽位表（见 acquire_slot）：保护 _next_slot / _free_slots
+        std::mutex _slot_mtx;
+        std::vector<int> _free_slots;
+        int _next_slot = 0;
     };
 
 } // namespace lcz_rpc
