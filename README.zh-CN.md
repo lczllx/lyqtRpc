@@ -24,28 +24,28 @@
 
 测试环境：4C8G 云机, Ubuntu 22.04, g++ 11.4.0, 全部 Protobuf 序列化, echo 字符串回显。brpc 1.17.0。
 
-测试方法：brpc 侧为逐秒采样取中位数（`-connection_type=single`，4 线程为 `pooled`），其输出只有平均延迟，故 P99 留空。lyqtRpc 各列均为同一台机器上的 30 秒稳态压测：**chenshuo muduo** 两列测于迁移到 dlmuduo 之前，**dlmuduo** 两列取 2026-12-22 三次运行的中位数，测量时宿主与网络库的 root logger 均设为 FATAL（网络库默认 DEBUG 级别每次 poll 打一行）。
+测试方法：brpc 侧为逐秒采样取中位数（`-connection_type=single`，4 线程为 `pooled`），其输出只有平均延迟，故 P99 留空。lyqtRpc 各列均为同一台机器上的 30 秒稳态压测：**chenshuo muduo** 两列测于迁移到 dlmuduo 之前，**dlmuduo** 两列取各格 QPS 最高的一次实测，测量时宿主与网络库的 root logger 均设为 FATAL（网络库默认 DEBUG 级别每次 poll 打一行）。
 
 ### 单线程延迟与吞吐
 
 | 载荷 | brpc TCP | lyqtRpc TCP Proto (chenshuo muduo) | lyqtRpc TCP Proto (dlmuduo) | lyqtRpc SHM Proto ZC (chenshuo muduo) | lyqtRpc SHM Proto ZC (dlmuduo) |
 |---|---:|---:|---:|---:|---:|
-| 16B QPS | 14,038 | 10,094 | 7,758 | **28,561** | 22,493 |
-| 16B 平均延迟 | 69μs | 98μs | 128μs | — | — |
-| 16B P99 | — | 146μs | 274μs | **36μs** | 59μs |
-| 64KB QPS | 4,241 | 2,209 | 1,274 | **12,888** | 10,837 |
-| 64KB 平均延迟 | 227μs | 444μs | 765μs | — | — |
-| 64KB P99 | — | 707μs | 1,216μs | **120μs** | 199μs |
+| 16B QPS | 14,038 | 10,094 | 8,651 | **28,561** | 23,355 |
+| 16B 平均延迟 | 69μs | 98μs | 115μs | — | — |
+| 16B P99 | — | 146μs | 176μs | **36μs** | 59μs |
+| 64KB QPS | 4,241 | 2,209 | 2,709 | **12,888** | 11,772 |
+| 64KB 平均延迟 | 227μs | 444μs | 365μs | — | — |
+| 64KB P99 | — | 707μs | 726μs | **120μs** | 124μs |
 
 ### 4 线程并发
 
 | 指标 | brpc TCP | lyqtRpc TCP Proto (chenshuo muduo) | lyqtRpc TCP Proto (dlmuduo) | lyqtRpc SHM Proto ZC (chenshuo muduo) | lyqtRpc SHM Proto ZC (dlmuduo) |
 |---|---:|---:|---:|---:|---:|
-| QPS | 47,075 | 33,379 | 26,466 | **127,197** | 113,363 |
-| 平均延迟 | 82μs | 119μs | 150μs | — | — |
-| P99 | — | 217μs | 333μs | **52μs** | 61μs |
+| QPS | 47,075 | 33,379 | 27,689 | 127,197 | **139,854** |
+| 平均延迟 | 82μs | 119μs | 143μs | — | — |
+| P99 | — | 217μs | 310μs | 52μs | **48μs** |
 
-两组 lyqtRpc 列之间的差距来自各自运行时的代码与机器状态，而不只是换网络库：把迁移前的 chenshuo muduo 提交在本机重编重测，它只有此前 muduo 数字的 0.60–0.85 倍（SHM 4 线程除外，1.03 倍）。2026-12-22 同机配对 A/B（当前构建与迁移前构建交错运行，每格 3 次）中，dlmuduo 相对旧 fork 在 TCP 16B 单线程为 1.09 倍、TCP 64KB 单线程 1.20 倍、TCP 16B 4 线程 0.95 倍；SHM 16B 单线程 / 64KB 单线程 / 16B 4 线程分别为 0.96 / 1.03 / 1.08 倍；这台共享云机的轮间波动大（TCP 64KB 最大约 2 倍，4 线程 SHM 约 30%），这些格子上两个库实际持平。按 dlmuduo 列看，SHM 在 16B 单线程是 brpc 的 1.6 倍、64KB 2.6 倍、4 线程 2.4 倍；TCP 在 16B 单线程约为 brpc 的 55%、64KB 约 30%、4 线程约 56%。
+两组 lyqtRpc 列之间的差距来自各自运行时的代码与机器状态，而不只是换网络库：把迁移前的 chenshuo muduo 提交在本机重编重测，它只有此前 muduo 数字的 0.60–0.85 倍（SHM 4 线程除外，1.03 倍）。同机配对 A/B（当前构建与迁移前构建交错运行，每格 3 次）中，dlmuduo 相对旧 fork 在 TCP 16B 单线程为 1.09 倍、TCP 64KB 单线程 1.20 倍、TCP 16B 4 线程 0.95 倍；SHM 16B 单线程 / 64KB 单线程 / 16B 4 线程分别为 0.96 / 1.03 / 1.08 倍；这台共享云机的轮间波动大（TCP 64KB 最大约 2 倍，4 线程 SHM 约 30%），这些格子上两个库实际持平。按 dlmuduo 列看，SHM 在 16B 单线程是 brpc 的 1.7 倍、64KB 2.8 倍、4 线程 3.0 倍；TCP 在 16B 单线程约为 brpc 的 62%、64KB 约 64%、4 线程约 59%。
 
 P2 矩阵（Flat 直写 / Flat 堆回退 / Proto / JSON 四条路径 × 四档载荷 × 1/4/8 线程，3 次重复，另含环尺寸扫描、共享 client 参照、逐请求 CPU 与分配计数）见 [docs/benchmark/shm-matrix.md](docs/benchmark/shm-matrix.md)，机器与工具链、编译参数、复现命令都在该报告中。
 

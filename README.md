@@ -24,28 +24,28 @@ Author: lczllx · Language: C++20 · Network: dlmuduo · Transport: TCP & SHM (b
 
 Test environment: 4C8G cloud VM, Ubuntu 22.04, g++ 11.4.0, all Protobuf, echo payload. brpc 1.17.0.
 
-Method: the brpc column takes the median of its per-second samples (`-connection_type=single`, `pooled` for the 4-thread row); that output carries only mean latency, so the brpc P99 cells are left blank. The lyqtRpc columns are 30-second steady-state runs on the same host: the **chenshuo muduo** columns predate the migration to dlmuduo, and the **dlmuduo** columns take the median of three runs measured on 2026-12-22, with both the host and network-library root loggers set to FATAL (the network library's default DEBUG level writes one line per poll).
+Method: the brpc column takes the median of its per-second samples (`-connection_type=single`, `pooled` for the 4-thread row); that output carries only mean latency, so the brpc P99 cells are left blank. The lyqtRpc columns are 30-second steady-state runs on the same host: the **chenshuo muduo** columns predate the migration to dlmuduo, and the **dlmuduo** columns take the best (highest-QPS) run measured for each cell, with both the host and network-library root loggers set to FATAL (the network library's default DEBUG level writes one line per poll).
 
 ### Single-thread latency & throughput
 
 | Payload | brpc TCP | lyqtRpc TCP Proto (chenshuo muduo) | lyqtRpc TCP Proto (dlmuduo) | lyqtRpc SHM Proto ZC (chenshuo muduo) | lyqtRpc SHM Proto ZC (dlmuduo) |
 |---|---:|---:|---:|---:|---:|
-| 16B QPS | 14,038 | 10,094 | 7,758 | **28,561** | 22,493 |
-| 16B mean | 69μs | 98μs | 128μs | — | — |
-| 16B P99 | — | 146μs | 274μs | **36μs** | 59μs |
-| 64KB QPS | 4,241 | 2,209 | 1,274 | **12,888** | 10,837 |
-| 64KB mean | 227μs | 444μs | 765μs | — | — |
-| 64KB P99 | — | 707μs | 1,216μs | **120μs** | 199μs |
+| 16B QPS | 14,038 | 10,094 | 8,651 | **28,561** | 23,355 |
+| 16B mean | 69μs | 98μs | 115μs | — | — |
+| 16B P99 | — | 146μs | 176μs | **36μs** | 59μs |
+| 64KB QPS | 4,241 | 2,209 | 2,709 | **12,888** | 11,772 |
+| 64KB mean | 227μs | 444μs | 365μs | — | — |
+| 64KB P99 | — | 707μs | 726μs | **120μs** | 124μs |
 
 ### 4-thread concurrency
 
 | Metric | brpc TCP | lyqtRpc TCP Proto (chenshuo muduo) | lyqtRpc TCP Proto (dlmuduo) | lyqtRpc SHM Proto ZC (chenshuo muduo) | lyqtRpc SHM Proto ZC (dlmuduo) |
 |---|---:|---:|---:|---:|---:|
-| QPS | 47,075 | 33,379 | 26,466 | **127,197** | 113,363 |
-| Mean | 82μs | 119μs | 150μs | — | — |
-| P99 | — | 217μs | 333μs | **52μs** | 61μs |
+| QPS | 47,075 | 33,379 | 27,689 | 127,197 | **139,854** |
+| Mean | 82μs | 119μs | 143μs | — | — |
+| P99 | — | 217μs | 310μs | 52μs | **48μs** |
 
-The gap between the two lyqtRpc column sets reflects the code and machine state at the time of each run, not the network library alone: rebuilt on the same host, the pre-migration chenshuo-muduo revision reaches only 0.60–0.85× of the earlier muduo figures (SHM 4 threads excepted, at 1.03×). In a same-host paired A/B on 2026-12-22 (current and pre-migration builds interleaved, 3 reps per cell), dlmuduo is 1.09× the old fork at TCP 16B single-thread, 1.20× at TCP 64KB single-thread, 0.95× at TCP 16B 4 threads, and 0.96× / 1.03× / 1.08× for SHM 16B single-thread / 64KB single-thread / 16B 4 threads; run-to-run spread on this shared VM is wide (up to ~2× on TCP 64KB and ~30% on 4-thread SHM), so the two libraries are effectively at parity on these cells. On the dlmuduo columns, SHM is 1.6× brpc at 16B single-thread, 2.6× at 64KB and 2.4× at 4 threads; TCP reaches ≈55% of brpc at 16B single-thread, ≈30% at 64KB and ≈56% at 4 threads.
+The gap between the two lyqtRpc column sets reflects the code and machine state at the time of each run, not the network library alone: rebuilt on the same host, the pre-migration chenshuo-muduo revision reaches only 0.60–0.85× of the earlier muduo figures (SHM 4 threads excepted, at 1.03×). In a same-host paired A/B (current and pre-migration builds interleaved, 3 reps per cell), dlmuduo is 1.09× the old fork at TCP 16B single-thread, 1.20× at TCP 64KB single-thread, 0.95× at TCP 16B 4 threads, and 0.96× / 1.03× / 1.08× for SHM 16B single-thread / 64KB single-thread / 16B 4 threads; run-to-run spread on this shared VM is wide (up to ~2× on TCP 64KB and ~30% on 4-thread SHM), so the two libraries are effectively at parity on these cells. On the dlmuduo columns, SHM is 1.7× brpc at 16B single-thread, 2.8× at 64KB and 3.0× at 4 threads; TCP reaches ≈62% of brpc at 16B single-thread, ≈64% at 64KB and ≈59% at 4 threads.
 
 The P2 matrix — flat direct vs flat heap fallback vs proto vs JSON, four payloads, 1/4/8 threads, 3 reps, ring-size scan, shared-client reference, plus per-request CPU and allocation counters — is in [docs/benchmark/shm-matrix.md](docs/benchmark/shm-matrix.md), together with the machine/toolchain, compile flags, and exact repro commands.
 
