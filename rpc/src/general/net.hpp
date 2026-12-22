@@ -250,8 +250,8 @@ namespace lcz_rpc
          public:
              using ptr = std::shared_ptr<MuduoServer>;
             MuduoServer(const int port, int thread_cnt = 1)
-            :_server(port)
-            ,_protocol(ProtocolFactory::create()){
+            :_protocol(ProtocolFactory::create())
+            ,_server(port){
                 if (thread_cnt > 1) _server.SetThreadCnt(thread_cnt);
             }
              // 启动服务器并进入事件循环（阻塞）
@@ -342,10 +342,11 @@ namespace lcz_rpc
            }
          private:
             const size_t _maxdatalen=1024*1024*10;   // 10MB，单消息最大长度，防止恶意或异常大包撑爆内存
-            TcpServer _server;
             BaseProtocol::ptr _protocol;
             std::unordered_map<PtrConnection/**<-- 网络连接指针 */,BaseConnection::ptr/**<-- 抽象连接指针 */> _connections;
             std::mutex _mutex;
+            // _server 放最后声明：逆序析构时先停 worker 线程，再销毁上面被回调访问的成员
+            TcpServer _server;
       };
       // 服务器工厂类：创建 MuduoServer 实例
       class ServerFactory

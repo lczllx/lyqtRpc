@@ -111,10 +111,10 @@ void proto_worker(const std::string& notify_path, const std::string& method,
 }
 
 int main(int argc, char* argv[]) {
-    lcz::LoggerManager::getInstance().rootLogger()->setLevel(lcz::LogLevel::value::ERROR);
+    lcz::LoggerManager::getInstance().rootLogger()->setLevel(lcz::LogLevel::value::FATAL);
     // dlmuduo 的 root logger 与 lcz 是两套，默认 DEBUG：事件循环每次 Poll 都打
     // 一行调试日志（且不带换行），格式化与写出的 CPU 会混进压测结果。
-    dlmuduo::LoggerManager::getInstance().rootLogger()->setLevel(dlmuduo::LogLevel::value::ERROR);
+    dlmuduo::LoggerManager::getInstance().rootLogger()->setLevel(dlmuduo::LogLevel::value::FATAL);
     std::string test_type = "single", method = "add";
     int requests = 10000, threads = 4, duration = 10, payload_size = 16;
     if (argc > 1) test_type = argv[1];

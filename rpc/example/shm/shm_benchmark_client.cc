@@ -129,7 +129,7 @@ void thread_worker(const std::string& notify_path, const std::string& method,
 }
 
 int main(int argc, char* argv[]) {
-    lcz::LoggerManager::getInstance().rootLogger()->setLevel(lcz::LogLevel::value::ERROR);
+    lcz::LoggerManager::getInstance().rootLogger()->setLevel(lcz::LogLevel::value::FATAL);
 
     std::string test_type = "single";
     std::string method    = "add";

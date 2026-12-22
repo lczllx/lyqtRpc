@@ -622,7 +622,7 @@ int main(int argc, char *argv[])
         // 客户端侧也关掉 ring 内直写；服务端由脚本用同一环境变量启动
         ::setenv("LCZ_SHM_DISABLE_DIRECT_WRITE", "1", 1);
     }
-    lcz::LoggerManager::getInstance().rootLogger()->setLevel(lcz::LogLevel::value::ERROR);
+    lcz::LoggerManager::getInstance().rootLogger()->setLevel(lcz::LogLevel::value::FATAL);
     configure_latency();
 
     if (a.mode == "shared")

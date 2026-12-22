@@ -488,3 +488,135 @@ QPS 为 3 轮中位数；P50/P99 为 4 线程每轮分位数取中位数。
   若要去掉，可让回调持 `shared_ptr`、快照时只拷贝指针，属于另一项改动。
 - 因此：**基线矩阵仍可代表 SHM 数据路径**；需要改读的数字只有 §6.4 与 §7 中 proto
   服务端的分配数（14 → 15），其它数字与结论不更新。
+
+## 10. 后续版本复核（dlmuduo 优化后）
+
+### 10.1 复核原因
+
+§9 的复核数据对应提交 `e49ec76c71ac`。基线之后，`main` 上的提交继续改动了被测程序：
+`48be5ee`（4 个 benchmark 入口把 dlmuduo root logger 设为 ERROR）、`b0b1b9b`
+（`ShmChannel::reserve` 在空环但帧在尾部放不下时将两个索引归零，修复永久等待）、
+`28a2b77`（客户端退出后回收 SHM 会话资源：`ShmServer*`/`ShmClient*`/`ShmChannel`
+增加存活通道与槽位复用，响应发送路径加 `life_mtx` 共享锁与状态检查，`req_fd` 读回调
+增加状态检查）；其余 `4a71c58`/`a2d46b9` 为测试、soak 脚本与 CI。
+
+`rpc/muduo` 在 `67e9152601f0` 之后合入一轮热路径优化，直至 `2d311d4b90c0`：日志系统
+同步与宏级短路（`132f37be`）、删除 Poller/Buffer 调试日志（`9ddadbbe`）、Buffer
+两段读与几何扩容（`bbd7964b`）、Connection 直写与按需 EPOLLOUT（`23535152`）、
+Poller 用 `epoll_event.data.ptr` 直接派发（`cf736814`）、EventLoop 复用 active 向量
+（`d7f3eb12`）、Channel 按事件分支选择性快照回调（`a621be13`）、loop 线程入队任务
+跳过 eventfd 唤醒（`2d311d4b`），另含循环线程绑定与 TcpServer 析构顺序修复
+（`c3ca01b7`）；其余为测试、CI 与示例改动。
+
+`ShmServerProto` 的 worker 事件循环仍用 dlmuduo `EventLoop`/`Channel` 包装 `req_fd`，
+且测量程序链接了新的日志系统；flat/flat-heap 是手写 epoll，不经过 dlmuduo。因此需要
+重跑核心矩阵，同时把 flat/flat-heap 当作环境漂移的对照。
+
+### 10.2 代码与构建
+
+| 项 | 值 |
+|---|---|
+| HEAD | `28a2b77a2d81`（`main`，工作区有未提交修改） |
+| 子模块 | `rpc/muduo @ 2d311d4b90c0`（`lczllx/dlmuduo` `perf/regression-round1`，工作区干净） |
+| 构建 | `rpc/build-bench`：Release，`-O3 -DNDEBUG`，`LCZ_SHM_PROFILE=ON` |
+| 工具链 | g++ 11.4.0，`/usr/bin/protoc` 3.12.4 |
+| 机器 | 同 §3（4 vCPU Xeon 8336C，内核 5.15.0-100） |
+| 矩阵参数 | 3 轮，预热 2 s，测量 10 s，server 4 worker，8 MB 主环，无绑核，全量延迟采样 |
+| 日志级别 | 矩阵 client 仅设宿主 `lcz`，矩阵 server 设 `lcz` 与 dlmuduo，均为 FATAL（§2.2 旧值为 ERROR） |
+| 源码 sha256 | client `d75ffd43…`，server `480006b6…`，`run_shm_matrix.sh` `3028ab42…`（未改） |
+| 二进制 sha256 | client `82ac5ae9…`，server `13f73096…` |
+
+相对 §9，被测量的宿主源码与子模块的改动范围：
+
+```bash
+git diff --stat e49ec76 28a2b77 -- rpc/src rpc/include rpc/example rpc/CMakeLists.txt
+#  12 files changed, 564 insertions(+), 47 deletions(-)
+git -C rpc/muduo diff --stat 67e9152601f0 2d311d4b90c0 -- src include
+#  20 files changed, 1058 insertions(+), 389 deletions(-)
+```
+
+宿主工作区相对 `28a2b77a2d81` 还有 11 个已跟踪文件的未提交修改（+15/−15）：
+`rpc/src/general/log_system/utility.hpp` 的 include guard 改名（避开与同步后 dlmuduo
+`utility.hpp` 的 guard 冲突），以及 10 个 benchmark 源文件的 root logger 级别
+`ERROR → FATAL`。侧车 `commit=28a2b77a2d81-dirty` 来自这些未提交修改和子模块指针
+变化（`67e9152601f0 → 2d311d4b90c0`，子模块工作区本身干净）。
+
+### 10.3 产物与范围
+
+- CSV：`shm-matrix-2026-12-22-core@28a2b77.csv`，55 行（表头 + 54 数据行），44 列，
+  ERROR 行 0，字段数漂移行 0，sha256 `1dff35292baf02b334e9f30fceb40e97be58a7f6679b5ac5004dab568bed73de`。
+- 侧车 `shm-matrix-2026-12-22-core@28a2b77.csv.meta.txt`：`commit=28a2b77a2d81-dirty
+  branch=main`、`result=PASS ok=54 total=54`，起止时间 2026-12-22T05:59:06Z–06:10:24Z。
+- 范围与 §9.3 相同：proto / flat / flat-heap × 16B / 64KB / 1MB × 1/4 线程，8 MB 环，
+  3 轮，共 54 案例；未跑 json、环尺寸扫描与 shared 组。复现命令同 §9.3 的临时脚本方式。
+
+### 10.4 结果
+
+QPS 为 3 轮中位数；P50/P99 为 4 线程每轮分位数取中位数。
+
+| path | payload | 1t QPS e49ec76 → 本次 | 4t QPS e49ec76 → 本次 | 4t P50/P99 e49ec76 → 本次 (µs) |
+|---|---:|---:|---:|---:|
+| flat | 16 | 39,327 → 35,571 | 356,478 → 323,034 | 9/19 → 11/24 |
+| flat | 65,536 | 19,913 → 18,036 | 123,253 → 96,969 | 28/76 → 31/117 |
+| flat | 1,048,576 | 3,490 → 2,161 | 13,846 → 10,696 | 271/653 → 340/811 |
+| flat-heap | 16 | 37,566 → 34,758 | 330,228 → 327,492 | 9/30 → 11/24 |
+| flat-heap | 65,536 | 15,865 → 13,505 | 66,150 → 50,965 | 53/134 → 71/173 |
+| flat-heap | 1,048,576 | 1,276 → 1,227 | 5,933 → 5,620 | 660/1,226 → 688/1,275 |
+| proto | 16 | 37,072 → 36,284 | 253,829 → 217,573 | 14/34 → 15/41 |
+| proto | 65,536 | 10,074 → 8,991 | 31,437 → 33,501 | 117/279 → 107/253 |
+| proto | 1,048,576 | 406 → 360 | 1,455 → 1,254 | 2,681/4,186 → 3,050/4,785 |
+
+**环境漂移对照**：不经过 dlmuduo 的 flat / flat-heap 共 12 格 QPS 全部低于 `e49ec76`，
+降幅 0.8%–38.1%（多数在 5%–23%）；走 dlmuduo 的 proto 6 格 QPS 中 5 格下降
+（2.1%–14.3%），64KB 4 线程上升 6.6%。因此本轮的绝对 QPS 差主要是机器状态漂移，
+不能把 proto 的绝对下降归因于 dlmuduo；可比较的是同一轮内部的路径比值与分配计数。
+
+比值：
+
+| 4t 比值 | §6 基线 (`a9e093d54ce8`) | §9 复核 (`e49ec76c71ac`) | 本次 (`2d311d4b90c0`) |
+|---|---:|---:|---:|
+| flat / flat-heap @16B | 1.04× | 1.08× | 0.99× |
+| flat / flat-heap @64KB | 1.72× | 1.86× | 1.90× |
+| flat / flat-heap @1MB | 2.33× | 2.33× | 1.90× |
+| flat / proto @16B | 1.53× | 1.40× | 1.48× |
+| flat / proto @64KB | 3.25× | 3.92× | 2.89× |
+| flat / proto @1MB | 9.83× | 9.52× | 8.53× |
+
+小载荷与 1MB 的倍数受轮间波动影响，但方向不变：直写对堆回退、flat 对 proto 的优势
+都随载荷增大，1MB 时 flat 仍是 proto 的 8.5 倍。
+
+### 10.5 分配结构变化
+
+除下面一条外，拷贝与分配结构逐项与 §9 一致：flat 两端 0 分配、每请求双向各 1 个
+PAD 帧；flat-heap 客户端 2/3 次、服务端 2/3 次、每请求 1 个 heap 帧；proto 客户端
+10.0 次、PAD/heap 帧为 0。
+
+**proto 服务端 `srv_alloc/ok` 由 15.0 降到 12.0**（1t/4t：16B 12.001/12.000，64KB
+12.004/11.972，1MB 12.099/11.613）。按每请求分配点对账，可由两处 dlmuduo 改动解释：
+
+1. 旧 `Poller::Poll` 对每个事件调用 `DLMUDUO_DEBUG(...)`。旧宏直接把 `__FILE__`、
+   `fmt` 传给 `Logger::Debug(const std::string&, ..., const std::string&, ...)`，即使
+   级别关闭，两个 `std::string` 形参也要在调用点构造；编译出的 `__FILE__` 是绝对长
+   路径、格式串长 43 B，都超过 libstdc++ 的 15 B SSO，每次事件产生 2 次堆分配。
+   `9ddadbbe` 删除了该日志（`132f37be` 的宏级短路同样让关闭级别不再求值实参）。
+2. 旧 `EventLoop::Start` 每轮循环都新建一个 `std::vector<Channel*> actives`。串行
+   echo 每轮通常只有 1 个事件，第一次 `push_back` 分配 1 次；`d7f3eb12` 把 vector
+   移到循环外复用后省去这 1 次。
+
+两项合计 −3，与 15 → 12 吻合；`e49ec76` 相对原始基线 14 的 +1（回调快照）仍保留：
+`a621be13` 按分支只快照实际用到的回调，读事件仍要拷贝 `_read_cb`（捕获
+`shared_ptr` + 指针 + fd 共 28 B，超过 libstdc++ `std::function` 的 16 B 小对象缓冲），
+因此这次分配在 proto 服务端没有消失。上述为按代码分配点与实测值的对账，未逐提交做
+二进制级二分。
+
+### 10.6 结论
+
+- **基线与 §9 的结构性结论仍成立**：flat 直写两端 0 分配、PAD 帧每请求双向各 1 个；
+  flat-heap 的 2/3 次分配与 1 个 heap 帧；proto 客户端 10 次分配；各路径相对快慢与
+  随载荷变化的趋势不变。
+- **proto 服务端分配数需要按新版本改读为 12**（旧文档 §6.4/§7 的 14 与 §9.5 的 15 是
+  各自版本的实测值）：日志宏短路/删除事件日志与 EventLoop active 向量复用合计省去
+  3 次分配，读回调快照的 1 次分配仍在。flat/flat-heap 不受 dlmuduo 影响，分配计数
+  与基线完全一致。
+- 本轮绝对 QPS 受机器漂移影响（不依赖 dlmuduo 的 12 格也全部下降），不与 §6 跨日
+  直接比较；`docs/benchmark/shm-matrix-2026-12-22-core@28a2b77.csv` 与侧车为完整原始记录。
