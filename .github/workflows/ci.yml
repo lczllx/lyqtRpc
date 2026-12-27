@@ -258,6 +258,20 @@ jobs:
           wait 2>/dev/null || true
           exit $FAIL
 
+      - name: Check benchmark aggregation (smoke only)
+        run: |
+          bin=rpc/build/bin
+          "$bin/benchmark_server" 38889 0 8080 0 0 & tcp=$!
+          "$bin/shm_benchmark_proto_server" & shm=$!
+          trap 'kill "$tcp" "$shm" 2>/dev/null || true' EXIT
+          sleep 1
+          kill -0 "$tcp" "$shm"
+          python3 rpc/example/benchmark/proto_medians.py "$RUNNER_TEMP/echo" --build rpc/build --port 38889 --seconds 1 --reps 3
+          test "$(wc -l < "$RUNNER_TEMP/echo/runs.csv")" -eq 7
+          for meta in docs/benchmark/*.csv.meta.txt; do
+            python3 rpc/example/shm/summarize_matrix.py "${meta%.meta.txt}" > "$RUNNER_TEMP/summary.csv"
+          done
+
   # 验证仓库根 Dockerfile 能构建（与上面并行，不推镜像到仓库）
   docker-image:
     runs-on: ubuntu-22.04
