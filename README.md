@@ -153,6 +153,8 @@ lyqtRpc/
 
 ## Build
 
+See the [C++ API and package guide](docs/en/api.md) for installation, source integration and compatibility.
+
 Two ways to build — system deps (fast) or vcpkg (zero-setup, cross-platform).
 
 ### 1. System deps (apt) — recommended

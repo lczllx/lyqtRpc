@@ -1,0 +1,22 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+find_dependency(CURL)
+find_package(Protobuf CONFIG QUIET)
+if(NOT Protobuf_FOUND)
+    find_dependency(Protobuf MODULE)
+endif()
+find_dependency(jsoncpp CONFIG)
+if(NOT TARGET jsoncpp_lib)
+    if(TARGET JsonCpp::JsonCpp)
+        add_library(jsoncpp_lib INTERFACE IMPORTED)
+        set_property(TARGET jsoncpp_lib PROPERTY INTERFACE_LINK_LIBRARIES JsonCpp::JsonCpp)
+    elseif(TARGET jsoncpp::jsoncpp)
+        add_library(jsoncpp_lib INTERFACE IMPORTED)
+        set_property(TARGET jsoncpp_lib PROPERTY INTERFACE_LINK_LIBRARIES jsoncpp::jsoncpp)
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/lyqtRpcTargets.cmake")
+check_required_components(lyqtRpc)

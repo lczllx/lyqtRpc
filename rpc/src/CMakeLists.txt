@@ -30,6 +30,8 @@ target_include_directories(lcz_registry_store
 target_link_libraries(lcz_registry_store
   PUBLIC
     CURL::libcurl
+    $<BUILD_INTERFACE:jsoncpp_lib>
+    $<INSTALL_INTERFACE:jsoncpp_lib>
 )
 
 # SHM Transport（共享内存零拷贝通道）
@@ -59,7 +61,8 @@ target_include_directories(lcz_rpc
     $<BUILD_INTERFACE:${LRPC_SRC_PARENT}>
     $<BUILD_INTERFACE:${LRPC_MUDUO_DIR}>
     $<BUILD_INTERFACE:${LRPC_BLD_PARENT}>
-    $<INSTALL_INTERFACE:include>
+    $<INSTALL_INTERFACE:include/lyqtRpc>
+    $<INSTALL_INTERFACE:include/lyqtRpc/src>
 )
 #任何链接 lcz_rpc 的可执行文件，自动带上这些库
 target_link_libraries(lcz_rpc
@@ -67,7 +70,17 @@ target_link_libraries(lcz_rpc
     lcz_registry_store
     lcz_shm
     lczmuduo
-    jsoncpp_lib
+    $<BUILD_INTERFACE:jsoncpp_lib>
+    $<INSTALL_INTERFACE:jsoncpp_lib>
     lcz_rpc_proto
     pthread
+)
+if(LCZ_HAVE_FLATBUFFERS)
+    target_link_libraries(lcz_rpc INTERFACE $<BUILD_INTERFACE:lcz_flatbuf>)
+endif()
+target_compile_features(lcz_rpc INTERFACE cxx_std_20)
+target_compile_definitions(lcz_rpc INTERFACE
+    LCZ_RPC_VERSION="${PROJECT_VERSION}"
+    LCZ_GIT_COMMIT="${LCZ_GIT_COMMIT}"
+    LCZ_BUILD_TIME="${LCZ_BUILD_TIME}"
 )

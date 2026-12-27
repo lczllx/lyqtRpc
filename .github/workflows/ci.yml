@@ -87,6 +87,9 @@ jobs:
             exit 1
           fi
 
+      - name: Test installed and source consumers
+        run: bash autobuild/test_consumer.sh
+
       # CMake 工程在子目录 rpc/（不是仓库根）
       # 使用 CMakePresets.json 的 system 预设：/usr/bin/gcc + /usr/bin/g++
       - name: Configure CMake
