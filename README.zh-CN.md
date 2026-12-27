@@ -174,6 +174,8 @@ cmake --build build -j$(nproc)
 
 **运行单测**：加 `-DLCZ_RPC_BUILD_TESTS=ON`（需已安装 `libgtest-dev`），构建后 `./build/bin/lcz_rpc_unit_tests`。
 
+[覆盖率报告](docs/en/coverage.md) 可通过 CI 下载，也可运行 `bash autobuild/coverage.sh` 生成。
+
 ### 2. vcpkg（零 apt 依赖、跨平台）
 
 ```bash

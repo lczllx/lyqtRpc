@@ -174,6 +174,8 @@ cmake --build build -j$(nproc)
 
 **Unit tests**: add `-DLCZ_RPC_BUILD_TESTS=ON` (needs `libgtest-dev`), then run `./build/bin/lcz_rpc_unit_tests`.
 
+Download the [coverage report](docs/en/coverage.md) from CI or run `bash autobuild/coverage.sh`.
+
 ### 2. vcpkg (zero apt deps, cross-platform)
 
 ```bash
