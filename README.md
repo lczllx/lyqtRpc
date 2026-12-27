@@ -1,6 +1,7 @@
 # lyqtRpc
 
 [![CI](https://github.com/lczllx/lyqtRpc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lczllx/lyqtRpc/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [中文](README.zh-CN.md)
 
@@ -51,7 +52,7 @@ The P2 matrix — flat direct vs flat heap fallback vs proto vs JSON, four paylo
 
 ## Quick Start
 
-Requirements: g++ 11 or newer (C++20), CMake ≥ 3.16.
+Requirements: g++ 11 or newer (C++20). The quick build script uses CMake presets (schema version 3) and requires CMake ≥ 3.21.
 
 ```bash
 git clone https://github.com/lczllx/lyqtRpc.git
@@ -204,4 +205,8 @@ First build downloads and compiles all deps (protobuf / curl / jsoncpp / flatbuf
 - No auth / encryption; no streaming RPC; Topic has no persistence
 - Unit tests cover core modules, circuit breaker, registry, load balancing, retry/backoff, topic, the SHM adaptor, the SHM channel concurrency contract (one channel written by several threads, a shared client with concurrent `send()`/`send_flat()`, flat direct-write and heap fallback (both paths mixed concurrently on one ring), and the response-direction fast path), and a real-TCP integration layer: framing (sticky/split/half frames), out-of-order response IDs, timeouts and late responses, a server process killed mid-call, invalid and oversized frames, no auto-reconnect after disconnect, and concurrent send/shutdown on a shared client. Still untested: registry and gateway over real TCP, negative-length frames (they wait forever by design), and complete frames of 10MB or more (the 10MB cap only fires on incomplete frames, so such a frame is closed mid-stream). Long-running behavior has its own soak suite (`ShmSoakTest.*`): sustained traffic with ring wrap-around, high-frequency client churn against one long-running server (driven past `max_clients` sessions, checking that the server's fds, threads and shm segments return to baseline after every disconnect), and repeated server SIGKILL/restart. Duration is set by `LCZ_SHM_SOAK_SECONDS` (default 3s in CI); `rpc/tests/run_shm_soak.sh` runs the same tests for hours (default 6h, `SMOKE=1` for 60s)
 
+## License
 
+lyqtRpc is licensed under the [MIT License](LICENSE). [dlmuduo](rpc/muduo) and other third-party components retain their own licenses.
+
+[Changelog](CHANGELOG.md)
