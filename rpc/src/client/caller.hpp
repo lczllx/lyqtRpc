@@ -228,7 +228,7 @@ namespace lcz_rpc
                             const Req &req, Resp *resp,
                             std::chrono::milliseconds timeout = std::chrono::seconds(5),
                             std::string *error_code = nullptr, // 默认5s超时，平衡慢请求与快速失败
-                            RpcError *err = nullptr) // 输出失败分类，供上层重试判定
+                            RpcError *err = nullptr, std::chrono::milliseconds *retry_after = nullptr) // 输出失败分类，供上层重试判定
             {
                 LCZ_DEBUG("RpcCaller call_proto sync method=%s", method_name.c_str());
                 std::string host = conn->peerAddress();
@@ -277,48 +277,11 @@ namespace lcz_rpc
                 }
                 if (proto_resp->rcode() == RespCode::BACKOFF)
                 {
-                    int64_t wait_ms = proto_resp->retryAfterMs();
-                    if (wait_ms <= 0) wait_ms = 10; // 兜底 10ms
-                    // BACKOFF 不是最终失败，下面还有重试；只有重试也失败才设 error_code = "backoff"
-                    LCZ_WARN("call_proto BACKOFF method=%s, 等待 %ldms 后重试一次", method_name.c_str(), wait_ms);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
-
-                    // 重试一次：重新构造请求再发，复用 trace_id 保持调用链完整
-                    auto retry_req = MessageFactory::create<ProtoRpcRequest>();
-                    retry_req->setId(uuid());
-                    retry_req->setMsgType(MsgType::REQ_RPC_PROTO);
-                    retry_req->setMethod(method_name);
-                    retry_req->setBody(body); // 复用已序列化的 body
-                    retry_req->setTraceId(req_msg->trace_id()); // 复用原始 trace_id
-                    retry_req->setSpanId(req_msg->span_id());   // 复用同一 span，重试不另起跨度
-                    BaseMessage::ptr retry_resp;
-                    RpcError retry_send_err = RpcError::TIMEOUT;
-                    if (!_requestor->send(conn, std::dynamic_pointer_cast<BaseMessage>(retry_req), retry_resp, timeout, &retry_send_err))
-                    {
-                        LCZ_ERROR("call_proto BACKOFF 重试 send 失败: err=%d", static_cast<int>(retry_send_err));
-                        if (error_code) *error_code = (retry_send_err == RpcError::BACKOFF) ? "queue_full" : "send_failed";
-                        if (err) *err = retry_send_err;
-                        if (_breaker && isHostSendFailure(retry_send_err)) _breaker->onFailure(method_name, host);
-                        return false;
-                    }
-                    proto_resp = std::dynamic_pointer_cast<ProtoRpcResponse>(retry_resp);
-                    if (!proto_resp)
-                    {
-                        LCZ_ERROR("call_proto BACKOFF 重试: response type not ProtoRpcResponse");
-                        if (error_code) *error_code = "parse_failed";
-                        if (err) *err = RpcError::SERVICE_ERROR;
-                        if (_breaker) _breaker->onFailure(method_name, host);
-                        return false;
-                    }
-                    if (proto_resp->rcode() == RespCode::BACKOFF)
-                    {
-                        LCZ_ERROR("call_proto BACKOFF 重试再次被拒绝 method=%s", method_name.c_str());
-                        if (error_code) *error_code = "backoff";
-                        if (err) *err = RpcError::BACKOFF;
-                        if (_breaker) _breaker->onFailure(method_name, host);
-                        return false;
-                    }
-                    // 重试后继续走 SUCCESS 校验路径
+                    if (retry_after)
+                        *retry_after = std::chrono::milliseconds(std::max<int64_t>(0, proto_resp->retryAfterMs()));
+                    if (error_code) *error_code = "backoff";
+                    if (err) *err = RpcError::BACKOFF;
+                    return false;
                 }
                 if (proto_resp->rcode() != RespCode::SUCCESS)
                 {
