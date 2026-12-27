@@ -1,6 +1,7 @@
 # lyqtRpc
 
 [![CI](https://github.com/lczllx/lyqtRpc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lczllx/lyqtRpc/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [English](README.md)
 
@@ -51,7 +52,7 @@ P2 矩阵（Flat 直写 / Flat 堆回退 / Proto / JSON 四条路径 × 四档�
 
 ## 快速开始
 
-环境要求：g++ 11 及以上（支持 C++20），CMake ≥ 3.16。
+环境要求：g++ 11 及以上（支持 C++20）。快速构建脚本使用 CMake 预设（格式版本 3），需要 CMake ≥ 3.21。
 
 ```bash
 git clone https://github.com/lczllx/lyqtRpc.git
@@ -204,4 +205,8 @@ cmake --build build-vcpkg -j$(nproc)
 - 无鉴权/加密、无流式 RPC、Topic 无持久化
 - 单测已覆盖核心模块、熔断器、注册中心、负载均衡、重试/退避、Topic、SHM 适配层、SHM 并发契约（同一通道多线程写、共享 client 多线程 `send()`/`send_flat()`、Flat 直写与堆回退（含同一环内两条路径并发混合）、响应方向快路径）与真实 TCP 链路：粘包/拆包/半包、乱序响应 ID、超时与迟到响应、服务端进程被中途杀死、非法帧与超长帧、断连不自动重连、共享 client 并发发送与关闭。尚未覆盖：注册中心与网关的真实 TCP、负长度帧（按设计永久等待）、≥10MB 的完整帧（10MB 上限只对不完整帧生效，这种帧在流式到达途中就会被关闭）。长跑行为有独立 soak 套件（`ShmSoakTest.*`）：持续收发并反复回绕、在同一个长期运行的服务端上高频连接/断开（累计会话数远超 `max_clients`，并断言每次断连后服务端 fd、线程数与 shm 段数回到基线）、server 反复 SIGKILL/重启。时长由 `LCZ_SHM_SOAK_SECONDS` 控制（CI 缺省 3 秒）；`rpc/tests/run_shm_soak.sh` 用同一批用例跑小时级（默认 6 小时，`SMOKE=1` 为 60 秒）
 
+## 许可证
 
+lyqtRpc 采用 [MIT 许可证](LICENSE)。[dlmuduo](rpc/muduo) 和其他第三方组件保留各自的许可证。
+
+[更新日志](CHANGELOG.md)

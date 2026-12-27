@@ -23,7 +23,7 @@ if(NOT LCZ_GIT_COMMIT)
 endif()
 string(TIMESTAMP LCZ_BUILD_TIME "%Y-%m-%dT%H:%M:%SZ")
 add_compile_definitions(
-    LCZ_RPC_VERSION="0.5.0"
+    LCZ_RPC_VERSION="0.6.0"
     LCZ_GIT_COMMIT="${LCZ_GIT_COMMIT}"
     LCZ_BUILD_TIME="${LCZ_BUILD_TIME}"
 )
