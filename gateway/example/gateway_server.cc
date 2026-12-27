@@ -76,6 +76,9 @@ int main(int argc, char* argv[])
     // ---- HTTP Server ----
     lcz_gateway::HttpServer srv(static_cast<uint16_t>(http_port), 4);
     g_server = &srv; // 供信号处理器跨线程调用 stop()
+    srv.setBlockingRoute([](const lcz_gateway::HttpReq &req) {
+        return req.method == "POST" && (req.path == "/api/echo" || req.path == "/api/add");
+    });
     srv.setCallback([&](const lcz_gateway::HttpReq &req,
                         lcz_gateway::HttpResp *resp)
                     {
