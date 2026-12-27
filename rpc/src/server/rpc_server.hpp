@@ -128,7 +128,7 @@ namespace lcz_rpc
             // 两套地址信息：1.rpc服务提供的访问地址信息2.注册中心服务端地址信息
             RpcServer(const HostInfo &access_addr, bool enablediscover = false, const HostInfo &registry_server_addr = HostInfo("", 0),
                       int worker_threads = 4)
-                : _access_addr(access_addr), _enablediscover(enablediscover), _dispacher(std::make_shared<Dispacher>()), _rpc_router(std::make_shared<RpcRouter>()), _proto_rpc_router(std::make_shared<ProtoRpcRouter>())
+                : _access_addr(access_addr), _enablediscover(enablediscover), _dispacher(std::make_shared<Dispacher>(true)), _rpc_router(std::make_shared<RpcRouter>()), _proto_rpc_router(std::make_shared<ProtoRpcRouter>())
             {
                 if (_enablediscover) // 如果启用服务发现，创建注册中心客户端
                 {
@@ -157,7 +157,8 @@ namespace lcz_rpc
 
                 // RpcServer 仅维持 Provider 心跳与负载上报
             }
-            // 注册 RPC 方法；若启用发现则同步向注册中心注册并启动心跳/负载上报
+            // 不同连接可并发调用同一 handler，共享业务状态需自行同步。
+        // 注册 RPC 方法；若启用发现则同步向注册中心注册并启动心跳/负载上报
             void registerMethod(const ServiceDescribe::ptr &service)
             {
                 // 如果启用服务发现，向注册中心注册方法并启动心跳/负载上报

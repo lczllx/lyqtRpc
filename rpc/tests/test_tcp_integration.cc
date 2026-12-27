@@ -13,8 +13,7 @@
 //       （net.hpp:97-102），语义是永久等待，不适合作为 CI 用例；
 //       ≥10MB 的完整帧——超 10MB 的不完整帧（第 5 个用例）必然先触发上限关闭；
 //       注册中心 / 网关的真实 TCP——它们不在本次范围。
-// 说明：服务端 Dispacher 在 handler 执行期间持锁（dispacher.hpp:70），同一服务端的
-//       RPC 处理是串行的；用例不假设两个请求能在服务端并行执行。
+// 不同连接上的 RPC handler 允许并发执行。
 // 所有等待用 system_clock + poll 截止（TSan 下 steady_clock 条件变量会误报）。
 // TCP 用例自带端口与后台线程，不要用 `ctest -j` 并行跑它们。
 
@@ -1471,4 +1470,18 @@ TEST(TcpIntegrationTest, SharedClientConcurrentSendAndClose)
         EXPECT_FALSE(client->connected());
         EXPECT_EQ(client->connection(), nullptr);
     }
+}
+
+TEST(TcpIntegrationTest, RefusedConnectReturnsAndCanRetry)
+{
+    auto port = pickFreePort();
+    ASSERT_NE(port, 0);
+    lcz_rpc::MuduoClient client("127.0.0.1", port);
+    auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(client.connectFor(ms(100)));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, ms(2000));
+    RealServer server(port, [](RpcServer &srv) { registerJsonEcho(srv, "tcp.echo"); });
+    ASSERT_TRUE(server.ok());
+    EXPECT_TRUE(client.connectFor(ms(2000)));
+    client.shutdown();
 }

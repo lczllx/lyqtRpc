@@ -1,4 +1,5 @@
 // Dispacher 单元测试：按 MsgType 派发到类型化 handler，未知类型关闭连接
+#include <future>
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>
@@ -75,4 +76,34 @@ TEST(DispacherTest, NullMessageNoDispatch)
     d.onMessage(conn, null_msg);
 
     EXPECT_EQ(conn->shutdown_count, 0);
+}
+
+TEST(DispacherTest, ConcurrentHandlersMakeProgress)
+{
+    Dispacher d(true);
+    std::promise<void> entered, release, progressed;
+    auto gate = release.get_future();
+    d.registerhandler<RpcRequest>(MsgType::REQ_RPC, [&](const auto &, auto &msg) {
+        if (msg->method() == "slow") {
+            entered.set_value();
+            gate.wait();
+        } else {
+            progressed.set_value();
+        }
+    });
+    auto invoke = [&](std::string name) {
+        auto req = std::make_shared<RpcRequest>();
+        req->setMsgType(MsgType::REQ_RPC);
+        req->setMethod(name);
+        BaseMessage::ptr base = req;
+        d.onMessage(std::make_shared<RecordingConnection>(), base);
+    };
+    auto slow = std::async(std::launch::async, invoke, "slow");
+    entered.get_future().wait();
+    auto fast = std::async(std::launch::async, invoke, "fast");
+    auto status = progressed.get_future().wait_for(std::chrono::seconds(2));
+    release.set_value();
+    slow.get();
+    fast.get();
+    EXPECT_EQ(status, std::future_status::ready);
 }

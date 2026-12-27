@@ -17,7 +17,7 @@
 #include <arpa/inet.h> // inet_pton
 #include "Buffer.hpp"//缓冲区
 #include "CallbackTypes.hpp"//回调函数
-#include "CountDownLatch.hpp"//倒计时器
+#include <future>
 #include <thread>
 #include <chrono>
 #include "serializer.hpp"
@@ -87,26 +87,17 @@ namespace lcz_rpc
     {
       public:
           using ptr = std::shared_ptr<LVProtocol>;
-          // 判断缓冲区中是否已有完整消息可解析
-          virtual bool canProcessed(const BaseBuffer::ptr &buf) override
+          static constexpr size_t kMaxFrame = 10 * 1024 * 1024;
+          bool invalidLength(const BaseBuffer::ptr &buf) override
           {
-            // 检查是否有足够的数据读取长度字段
-            if(buf->readableSize() < _totalfield_len)
-            {
-               return false;
-            }
-            // 检查完整消息是否已到达（peekInt32 返回的是消息体长度）
-            int32_t body_len = buf->peekInt32();
-            // 长度字段来自网络，负数非法；负数隐式转 size_t 会与可读字节比较失真，这里显式拒绝
-            if(body_len < 0)
-            {
-               return false;
-            }
-            if(body_len > buf->readableSize() - _totalfield_len)
-            {
-               return false;  // 数据不完整，继续等待
-            }
-            return true;
+              if (buf->readableSize() < _totalfield_len) return false;
+              int32_t len = buf->peekInt32();
+              return len < 8 || static_cast<size_t>(len) > kMaxFrame - _totalfield_len;
+          }
+          bool canProcessed(const BaseBuffer::ptr &buf) override
+          {
+              if (buf->readableSize() < _totalfield_len || invalidLength(buf)) return false;
+              return static_cast<size_t>(buf->peekInt32()) <= buf->readableSize() - _totalfield_len;
           }
           // 从缓冲区解析一条完整消息，填充 msg
           virtual bool onMessage(const BaseBuffer::ptr &buf, BaseMessage::ptr &msg) override
@@ -144,6 +135,8 @@ namespace lcz_rpc
 
             //获取消息类型和ID长度和数据长度
             int32_t msgtype = static_cast<int32_t>(msg->msgType());
+            if (id.size() > kMaxFrame - 12 || data.size() > kMaxFrame - 12 - id.size())
+                return {};
             int32_t id_len = static_cast<int32_t>(id.size());
             int32_t data_len = static_cast<int32_t>(data.size());
 
@@ -156,7 +149,7 @@ namespace lcz_rpc
             auto id_len_net = htonl(id_len);
 
             std::string output;
-            output.reserve(total_len);
+            output.reserve(_totalfield_len + total_len);
             output.append((char*)&total_len_net,_totalfield_len);
             output.append((char*)&msgtype_net,_msgtypefield_len);
             output.append((char*)&id_len_net,_msgidfield_len);
@@ -199,6 +192,7 @@ namespace lcz_rpc
           {
             if (!_open.load(std::memory_order_acquire)) return false;
             std::string data=_protocol->serialize(msg);
+            if (data.empty()) return false;
             _connection->Send(data.data(), data.size());
             return true;
           }
@@ -306,17 +300,11 @@ namespace lcz_rpc
               auto base_buf=BufferFactory::create(buf);
               while(true)
               {
-                 if(_protocol->canProcessed(base_buf)==false)
-                 {
-                    LCZ_DEBUG("数据不完整，继续等待");
-                    if(base_buf->readableSize()>_maxdatalen)
-                    {
-                     conn->Shutdown();
-                       LCZ_ERROR("数据长度超过最大值");
-                       return;
-                    }
-                    break;
-                 }
+                 if (!_protocol->canProcessed(base_buf))
+                  {
+                      if (_protocol->invalidLength(base_buf)) conn->Shutdown();
+                      return;
+                  }
 
                  BaseMessage::ptr msg;
                bool ret = _protocol->onMessage(base_buf, msg);
@@ -341,7 +329,6 @@ namespace lcz_rpc
               }
            }
          private:
-            const size_t _maxdatalen=1024*1024*10;   // 10MB，单消息最大长度，防止恶意或异常大包撑爆内存
             BaseProtocol::ptr _protocol;
             std::unordered_map<PtrConnection/**<-- 网络连接指针 */,BaseConnection::ptr/**<-- 抽象连接指针 */> _connections;
             std::mutex _mutex;
@@ -375,8 +362,11 @@ namespace lcz_rpc
             MuduoClient(const std::string& sip,const int sport)
             :_protocol(ProtocolFactory::create())
             ,_baceloop(_loopthread.startLoop())
-            ,_downlatch(new CountDownLatch(1))
-            ,_client(_baceloop,resolveHost(sip,sport),"MuduoClient"){}
+            ,_client(_baceloop,resolveHost(sip,sport),"MuduoClient")
+            {
+                _client.SetConnectionCallback(std::bind(&MuduoClient::onConnection,this,std::placeholders::_1));
+                _client.SetMessageCallback(std::bind(&MuduoClient::onMessage,this,std::placeholders::_1,std::placeholders::_2));
+            }
             // 析构前关闭连接：MuduoClient 的 _connection 比 _loopthread 先析构，
             // 不先停掉连接会让 loop 线程继续访问正在销毁的成员
             ~MuduoClient() { shutdown(); }
@@ -413,7 +403,7 @@ namespace lcz_rpc
                    _closed->closed = false;
                  }
                  _ever_connected.store(true, std::memory_order_release);
-                 _downlatch->countDown();
+                 _connected.notify_all();
               }
               else{
                 LCZ_DEBUG("连接断开");
@@ -444,16 +434,11 @@ namespace lcz_rpc
 
              while(true)
              {
-                if(_protocol->canProcessed(bace_buf)==false)
-                {
-                   LCZ_DEBUG("数据不完整，继续等待");
-                   if(bace_buf->readableSize()>_maxdatalen)
-                   {
-                      LCZ_ERROR("数据长度超过最大值");
+                if (!_protocol->canProcessed(bace_buf))
+                  {
+                      if (_protocol->invalidLength(bace_buf)) conn->Shutdown();
                       return;
-                   }
-                   break;
-                }
+                  }
                 BaseMessage::ptr msg;
                 bool ret=_protocol->onMessage(bace_buf,msg);
                 if(!ret){conn->Shutdown();LCZ_ERROR("处理消息失败");return;}
@@ -466,17 +451,31 @@ namespace lcz_rpc
              }
            }
            // 连接服务器并阻塞等待连接建立（支持断线重连）
-           virtual void connect() override
+           virtual void connect() override { connectFor(std::chrono::seconds(5)); }
+
+           bool connectFor(std::chrono::milliseconds timeout)
            {
-             _client.SetConnectionCallback(std::bind(&MuduoClient::onConnection,this,std::placeholders::_1));
-             _client.SetMessageCallback(std::bind(&MuduoClient::onMessage,this,std::placeholders::_1,std::placeholders::_2));
-              // 每次 connect 重建 latch，支持重复调用（断线重连等场景）
-              _downlatch.reset(new CountDownLatch(1));
-              _client.connect();
-               _downlatch->wait();
-               LCZ_DEBUG("连接服务器成功！");
-            }
-             // 断开与服务器的连接；等到 loop 线程完成连接清理再返回
+               if (_baceloop->IsInLoop()) return connected();
+               std::lock_guard<std::mutex> attempt(_connect_mutex);
+               if (connected()) return true;
+               _client.connect();
+               std::unique_lock<std::mutex> lock(_conn_mutex);
+               if (_connected.wait_until(lock, std::chrono::system_clock::now() + timeout,
+                                         [this] { return !!_connection; }))
+                   return true;
+               lock.unlock();
+
+               // 等待 loop 完成清理，避免旧连接任务影响下一次 connect。
+               auto stopped = std::make_shared<std::promise<void>>();
+               auto done = stopped->get_future();
+               _baceloop->TasksInLoop([this, stopped] {
+                   _client.stop();
+                   stopped->set_value();
+               });
+               done.wait();
+               return false;
+           }
+           // 断开与服务器的连接；等到 loop 线程完成连接清理再返回
              virtual void shutdown() override
              {
                _client.disconnect();
@@ -528,7 +527,6 @@ namespace lcz_rpc
                return conn && conn->connected();
              }
         private:
-           const size_t _maxdatalen=1024*1024*10;   // 10MB，单消息最大长度，防止恶意或异常大包撑爆内存
            // 关闭信号/互斥量必须比 _loopthread 先声明（后析构），
            // loop 线程的关闭回调仍会用到它们
            std::shared_ptr<ClosedSignal> _closed = std::make_shared<ClosedSignal>();
@@ -537,7 +535,8 @@ namespace lcz_rpc
            BaseProtocol::ptr _protocol;
            EventLoopThread _loopthread;
            EventLoop* _baceloop;
-           std::unique_ptr<CountDownLatch> _downlatch;
+           std::mutex _connect_mutex;
+           std::condition_variable _connected;
            TcpClient _client;
            BaseConnection::ptr _connection;
       };
