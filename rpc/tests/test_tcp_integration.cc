@@ -1472,3 +1472,17 @@ TEST(TcpIntegrationTest, SharedClientConcurrentSendAndClose)
         EXPECT_EQ(client->connection(), nullptr);
     }
 }
+
+TEST(TcpIntegrationTest, RefusedConnectReturnsAndCanRetry)
+{
+    auto port = pickFreePort();
+    ASSERT_NE(port, 0);
+    lcz_rpc::MuduoClient client("127.0.0.1", port);
+    auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(client.connectFor(ms(100)));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, ms(2000));
+    RealServer server(port, [](RpcServer &srv) { registerJsonEcho(srv, "tcp.echo"); });
+    ASSERT_TRUE(server.ok());
+    EXPECT_TRUE(client.connectFor(ms(2000)));
+    client.shutdown();
+}

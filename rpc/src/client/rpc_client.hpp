@@ -507,6 +507,7 @@ namespace lcz_rpc
                 client->setMessageCallback(msg_cb);
                 // client->setConnectionCallback(onConnection);
                 client->connect();
+                if (!client->connected()) return client;
 
                 BaseClient::ptr existing;
                 bool redundant = false;

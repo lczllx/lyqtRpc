@@ -17,7 +17,7 @@
 #include <arpa/inet.h> // inet_pton
 #include "Buffer.hpp"//缓冲区
 #include "CallbackTypes.hpp"//回调函数
-#include "CountDownLatch.hpp"//倒计时器
+#include <future>
 #include <thread>
 #include <chrono>
 #include "serializer.hpp"
@@ -375,8 +375,11 @@ namespace lcz_rpc
             MuduoClient(const std::string& sip,const int sport)
             :_protocol(ProtocolFactory::create())
             ,_baceloop(_loopthread.startLoop())
-            ,_downlatch(new CountDownLatch(1))
-            ,_client(_baceloop,resolveHost(sip,sport),"MuduoClient"){}
+            ,_client(_baceloop,resolveHost(sip,sport),"MuduoClient")
+            {
+                _client.SetConnectionCallback(std::bind(&MuduoClient::onConnection,this,std::placeholders::_1));
+                _client.SetMessageCallback(std::bind(&MuduoClient::onMessage,this,std::placeholders::_1,std::placeholders::_2));
+            }
             // 析构前关闭连接：MuduoClient 的 _connection 比 _loopthread 先析构，
             // 不先停掉连接会让 loop 线程继续访问正在销毁的成员
             ~MuduoClient() { shutdown(); }
@@ -413,7 +416,7 @@ namespace lcz_rpc
                    _closed->closed = false;
                  }
                  _ever_connected.store(true, std::memory_order_release);
-                 _downlatch->countDown();
+                 _connected.notify_all();
               }
               else{
                 LCZ_DEBUG("连接断开");
@@ -466,17 +469,29 @@ namespace lcz_rpc
              }
            }
            // 连接服务器并阻塞等待连接建立（支持断线重连）
-           virtual void connect() override
+           virtual void connect() override { connectFor(std::chrono::seconds(5)); }
+
+           bool connectFor(std::chrono::milliseconds timeout)
            {
-             _client.SetConnectionCallback(std::bind(&MuduoClient::onConnection,this,std::placeholders::_1));
-             _client.SetMessageCallback(std::bind(&MuduoClient::onMessage,this,std::placeholders::_1,std::placeholders::_2));
-              // 每次 connect 重建 latch，支持重复调用（断线重连等场景）
-              _downlatch.reset(new CountDownLatch(1));
-              _client.connect();
-               _downlatch->wait();
-               LCZ_DEBUG("连接服务器成功！");
-            }
-             // 断开与服务器的连接；等到 loop 线程完成连接清理再返回
+               std::lock_guard<std::mutex> attempt(_connect_mutex);
+               if (connected()) return true;
+               _client.connect();
+               std::unique_lock<std::mutex> lock(_conn_mutex);
+               if (_connected.wait_for(lock, timeout, [this] { return !!_connection; }))
+                   return true;
+               lock.unlock();
+
+               // 等待 loop 完成清理，避免旧连接任务影响下一次 connect。
+               std::promise<void> stopped;
+               auto done = stopped.get_future();
+               _baceloop->TasksInLoop([this, &stopped] {
+                   _client.stop();
+                   stopped.set_value();
+               });
+               done.wait();
+               return false;
+           }
+           // 断开与服务器的连接；等到 loop 线程完成连接清理再返回
              virtual void shutdown() override
              {
                _client.disconnect();
@@ -537,7 +552,8 @@ namespace lcz_rpc
            BaseProtocol::ptr _protocol;
            EventLoopThread _loopthread;
            EventLoop* _baceloop;
-           std::unique_ptr<CountDownLatch> _downlatch;
+           std::mutex _connect_mutex;
+           std::condition_variable _connected;
            TcpClient _client;
            BaseConnection::ptr _connection;
       };
