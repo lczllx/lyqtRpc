@@ -267,8 +267,11 @@ namespace lcz_rpc
             // 注入序列化器，默认 ProtobufSerializer
             void setSerializer(std::shared_ptr<ISerializer> s)
             {
+                if (!s) return;
+                std::lock_guard<std::mutex> lock(_mutex);
+                _serializer = s;
                 if (_rpc_client) _rpc_client->setSerializer(s);
-                if (_discover_client) _discover_client->setSerializer(s);
+                for (auto &[host, client] : _rpc_clients) client->setSerializer(s);
             }
             // 设置负载均衡策略
             void setloadbalanceStrategy(LoadBalanceStrategy strategy)
@@ -520,6 +523,7 @@ namespace lcz_rpc
                     }
                     else
                     {
+                        if (_serializer) client->setSerializer(_serializer);
                         _rpc_clients[host] = client;
                     }
                 }
@@ -581,6 +585,7 @@ namespace lcz_rpc
 
         private:
             std::mutex _mutex;
+            ISerializer::ptr _serializer;
             bool _enablediscover;
             BaseClient::ptr _rpc_client;
             std::unordered_map<HostInfo, BaseClient::ptr, HostInfoHash> _rpc_clients; // 连接池（长连接），收到 OFFLINE 通知后通过 delClient 回调删除

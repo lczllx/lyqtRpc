@@ -128,7 +128,7 @@ namespace lcz_rpc
             std::string data=buf->retrieveAsString(static_cast<size_t>(data_len));
             msg=MessageFactory::create(msgtype);
             if(msg.get()==nullptr){LCZ_ERROR("创建消息失败");return false;}
-            bool ret=_serializer->decode(data, msg);//通过序列化器反序列化数据
+            bool ret=_serializer.load()->decode(data, msg);//通过序列化器反序列化数据
             if(!ret){LCZ_ERROR("反序列化数据失败");return false;}
             msg->setId(id);
             msg->setMsgType(msgtype);
@@ -138,7 +138,7 @@ namespace lcz_rpc
           virtual std::string serialize(const BaseMessage::ptr &msg) override
           {
             //len msgtype idlen id data
-            std::string data=_serializer->encode(msg);//通过序列化器序列化数据
+            std::string data=_serializer.load()->encode(msg);//通过序列化器序列化数据
             if(data.empty()){LCZ_ERROR("序列化数据失败");return "";}
             std::string id=msg->rid();
 
@@ -171,7 +171,7 @@ namespace lcz_rpc
           const size_t _totalfield_len=4;
           const size_t _msgtypefield_len=4;
           const size_t _msgidfield_len=4;
-          ISerializer::ptr _serializer = std::make_shared<ProtobufSerializer>(); // 默认 protobuf
+          std::atomic<ISerializer::ptr> _serializer{std::make_shared<ProtobufSerializer>()}; // 默认 protobuf
       };
       // 协议工厂类：创建 LVProtocol 实例
       class ProtocolFactory
