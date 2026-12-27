@@ -199,7 +199,7 @@ namespace lcz_rpc
           {
             if (!_open.load(std::memory_order_acquire)) return false;
             std::string data=_protocol->serialize(msg);
-            _connection->Send(data.data(), data.size());
+            _connection->Send(std::move(data));
             return true;
           }
           // 关闭底层 TCP 连接
