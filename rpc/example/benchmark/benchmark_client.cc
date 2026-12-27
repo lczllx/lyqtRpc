@@ -130,7 +130,8 @@ void single_thread_test(lcz_rpc::client::RpcClient& client, const std::string& m
 // 多线程测试
 void multi_thread_test(lcz_rpc::client::RpcClient& client, const std::string& method,
                       int total_requests, int thread_count, BenchmarkStats& stats,
-                      int duration_sec = 0) {
+                      int duration_sec,
+                      const std::vector<lcz_rpc::client::RpcClient::ptr>& clients) {
     int requests_per_thread = (duration_sec > 0) ? 99999999 : total_requests / thread_count;
     auto deadline = (duration_sec > 0)
         ? std::chrono::steady_clock::now() + std::chrono::seconds(duration_sec)
@@ -142,6 +143,9 @@ void multi_thread_test(lcz_rpc::client::RpcClient& client, const std::string& me
     std::atomic<int64_t> total_lat_us{0};
     auto report_start = std::chrono::steady_clock::now();
 
+    auto clientFor = [&](int t) -> lcz_rpc::client::RpcClient& {
+        return t == 0 || clients.empty() ? client : *clients[t - 1];
+    };
     auto run_add = [&](int t) {
         AddRequest req; req.set_num1(10); req.set_num2(20);
         int batch = 0; double bl = 0; auto next = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -149,7 +153,7 @@ void multi_thread_test(lcz_rpc::client::RpcClient& client, const std::string& me
             auto t1 = std::chrono::steady_clock::now();
             if (duration_sec > 0 && t1 >= deadline) break;
             AddResponse resp;
-            bool ok = client.call_proto<AddRequest, AddResponse>("add", req, &resp);
+            bool ok = clientFor(t).call_proto<AddRequest, AddResponse>("add", req, &resp);
             auto t2 = std::chrono::steady_clock::now();
             double lat = std::chrono::duration_cast<std::chrono::microseconds>(t2-t1).count();
             thread_stats[t].record(lat, ok);
@@ -163,7 +167,7 @@ void multi_thread_test(lcz_rpc::client::RpcClient& client, const std::string& me
             auto t1 = std::chrono::steady_clock::now();
             if (duration_sec > 0 && t1 >= deadline) break;
             EchoResponse resp;
-            bool ok = client.call_proto<EchoRequest, EchoResponse>("echo", req, &resp);
+            bool ok = clientFor(t).call_proto<EchoRequest, EchoResponse>("echo", req, &resp);
             auto t2 = std::chrono::steady_clock::now();
             double lat = std::chrono::duration_cast<std::chrono::microseconds>(t2-t1).count();
             thread_stats[t].record(lat, ok);
@@ -176,7 +180,7 @@ void multi_thread_test(lcz_rpc::client::RpcClient& client, const std::string& me
             auto t1 = std::chrono::steady_clock::now();
             if (duration_sec > 0 && t1 >= deadline) break;
             HeavyResponse resp;
-            bool ok = client.call_proto<HeavyRequest, HeavyResponse>("heavy_compute", req, &resp);
+            bool ok = clientFor(t).call_proto<HeavyRequest, HeavyResponse>("heavy_compute", req, &resp);
             auto t2 = std::chrono::steady_clock::now();
             thread_stats[t].record(std::chrono::duration_cast<std::chrono::microseconds>(t2-t1).count(), ok);
         }
@@ -376,7 +380,15 @@ int main(int argc, char* argv[])
         stats.end_time = std::chrono::steady_clock::now();
     } else if (test_type == "multi") {
         std::cout << "多线程测试，线程数: " << threads << ", 总请求数: " << requests << std::endl;
-        multi_thread_test(client, method, requests, threads, stats, duration);
+        // 末尾传 per-thread 时，每个线程独占一条连接；默认仍共享一个客户端。
+        std::vector<lcz_rpc::client::RpcClient::ptr> clients;
+        if (argc > 12 && std::string(argv[12]) == "per-thread") {
+            for (int i = 1; i < threads; ++i)
+                clients.push_back(std::make_shared<lcz_rpc::client::RpcClient>(
+                    use_discover, server_ip, use_discover ? registry_port : server_port));
+        }
+        std::cout << "TCP clients: " << clients.size() + 1 << std::endl;
+        multi_thread_test(client, method, requests, threads, stats, duration, clients);
     } else if (test_type == "throughput") {
         std::cout << "吞吐量测试，持续时间: " << duration << " 秒" << std::endl;
         throughput_test(client, method, duration, stats);
