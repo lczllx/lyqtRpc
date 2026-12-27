@@ -1,6 +1,23 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(lcz_rpc LANGUAGES CXX)
+# vcpkg.json 是版本来源。保留 CMake 3.16 对非预设构建的支持。
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg.json")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg.json" _manifest)
+if(CMAKE_VERSION VERSION_LESS 3.19)
+    string(REGEX MATCH [["version" *: *"([0-9]+[.][0-9]+[.][0-9]+)"]] _match "${_manifest}")
+    set(_version "${CMAKE_MATCH_1}")
+else()
+    string(JSON _version GET "${_manifest}" version)
+endif()
+if(NOT _version MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
+    message(FATAL_ERROR "rpc/vcpkg.json 需要 major.minor.patch 版本号")
+endif()
+project(lcz_rpc VERSION ${_version} LANGUAGES CXX)
+
+set(_standalone OFF)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(_standalone ON)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON) #编译器必须支持 C++20
@@ -14,7 +31,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON) #生成 compile_commands.json（给 IDE）
 # ---- lyqtrpc_build_info 版本元数据 ----
 # 在 cmake 配置时捕获 git commit（HEAD），构建时有此定义则嵌入二进制
 execute_process(COMMAND git rev-parse --short=8 HEAD
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     OUTPUT_VARIABLE LCZ_GIT_COMMIT
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET)
@@ -23,12 +40,12 @@ if(NOT LCZ_GIT_COMMIT)
 endif()
 string(TIMESTAMP LCZ_BUILD_TIME "%Y-%m-%dT%H:%M:%SZ")
 add_compile_definitions(
-    LCZ_RPC_VERSION="0.6.0"
+    LCZ_RPC_VERSION="${PROJECT_VERSION}"
     LCZ_GIT_COMMIT="${LCZ_GIT_COMMIT}"
     LCZ_BUILD_TIME="${LCZ_BUILD_TIME}"
 )
 
-option(LCZ_RPC_BUILD_EXAMPLES "构建 example 目录中的示例程序" ON)
+option(LCZ_RPC_BUILD_EXAMPLES "构建 example 目录中的示例程序" ${_standalone})
 option(LCZ_RPC_BUILD_TESTS "构建单元测试（GoogleTest，需系统已安装，如 Ubuntu: libgtest-dev）" OFF)
 option(LCZ_RPC_SANITIZE "启用 AddressSanitizer + UndefinedBehaviorSanitizer（仅测试用，会拖慢 2~5 倍，勿用于生产）" OFF)
 option(LCZ_RPC_TSAN "启用 ThreadSanitizer（数据竞争 / 内存序检测；与 ASan 互斥，需单独建目录）" OFF)
@@ -121,8 +138,8 @@ protobuf_generate_cpp(LCZ_PROTO_SRCS LCZ_PROTO_HDRS ${LCZ_PROTO_FILE})
 add_library(lcz_rpc_proto STATIC ${LCZ_PROTO_SRCS}) #产物：liblcz_rpc_proto.a
 target_link_libraries(lcz_rpc_proto PUBLIC protobuf::libprotobuf)
 target_include_directories(lcz_rpc_proto PUBLIC
-  ${CMAKE_CURRENT_BINARY_DIR}
-  ${Protobuf_INCLUDE_DIRS}
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
+  $<INSTALL_INTERFACE:include/lyqtRpc>
 )
 
 # dlmuduo（自有网络库）已作为子目录 vendored 在 muduo/，直接随本工程编译，无需拉取外部子模块。
@@ -194,6 +211,10 @@ endif()
 add_subdirectory(muduo)
 
 add_subdirectory(src)
+add_library(lyqtRpc::lcz_rpc ALIAS lcz_rpc)
+if(_standalone)
+    include(cmake/install.cmake)
+endif()
 
 # ---- Fuzzing：libFuzzer 驱动 LV 协议解析 ----
 if(LCZ_RPC_BUILD_FUZZER)
@@ -212,8 +233,8 @@ if(LCZ_RPC_BUILD_TESTS)
   add_subdirectory(tests)
 endif()
 
-option(LCZ_RPC_BUILD_GATEWAY "Build API Gateway" ON)
+option(LCZ_RPC_BUILD_GATEWAY "Build API Gateway" ${_standalone})
 if(LCZ_RPC_BUILD_GATEWAY)
-  add_subdirectory(../gateway ${CMAKE_BINARY_DIR}/gateway)
+  add_subdirectory(../gateway ${CMAKE_CURRENT_BINARY_DIR}/gateway)
 endif()
 
