@@ -224,6 +224,14 @@ namespace lcz_rpc
             return _connection->peerAddress().toIpPort();  // InetAddress::toIpPort() → "10.0.0.1:8889"
           }
           // 获取底层连接的 EventLoop，供 Requestor 等设置超时定时器
+          CancelTimer scheduleTimeout(std::chrono::milliseconds timeout, std::function<void()> cb) override
+          {
+              auto loop = getLoop();
+              if (!loop) return {};
+              auto id = loop->runAfter(timeout.count() / 1000.0, std::move(cb));
+              return [loop, id] { loop->cancel(id); };
+          }
+
           EventLoop* getLoop() const
           {
             return _connection->GetLoop();

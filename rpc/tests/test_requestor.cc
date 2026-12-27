@@ -155,3 +155,25 @@ TEST(RequestorTest, CallbackExpiresOnceAndReleasesState)
     EXPECT_EQ(calls, 10000);
     EXPECT_EQ(req.pendingCount(), 0u);
 }
+
+TEST(RequestorTest, TransportTimerExpiresCallback)
+{
+    struct TimedConnection : FakeConnection
+    {
+        std::function<void()> fire;
+        CancelTimer scheduleTimeout(std::chrono::milliseconds, std::function<void()> cb) override
+        {
+            fire = std::move(cb);
+            return {};
+        }
+    };
+    auto conn = std::make_shared<TimedConnection>();
+    Requestor req;
+    int calls = 0;
+    ASSERT_TRUE(req.send(conn, makeRpcRequest("timer"), [&](const BaseMessage::ptr &) { ++calls; }));
+    ASSERT_TRUE(conn->fire);
+    conn->fire();
+    conn->fire();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(req.pendingCount(), 0u);
+}
