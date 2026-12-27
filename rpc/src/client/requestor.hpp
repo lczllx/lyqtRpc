@@ -39,6 +39,7 @@ namespace lcz_rpc
                 std::weak_ptr<BaseConnection> connection;
             };
         private:
+            const size_t _max_pending = 4096;
             struct Pending
             {
                 std::mutex mutex;
@@ -48,6 +49,7 @@ namespace lcz_rpc
 
         public:
             Requestor() = default;
+            explicit Requestor(size_t max_pending) : _max_pending(max_pending) {}
             Requestor(const Requestor &) = delete;
             Requestor &operator=(const Requestor &) = delete;
             // 处理服务端响应：根据消息 id 匹配请求，触发对应的 promise 或回调
@@ -109,11 +111,9 @@ namespace lcz_rpc
                      RpcError *err = nullptr)
             {
                 if (!conn) { if (err) *err = RpcError::CONN_CLOSED; return false; }
-                ReqDescribe::ptr req_desc=newDesc(req,ReqType::ASYNC);
+                ReqDescribe::ptr req_desc=newDesc(req,ReqType::ASYNC,err);
                 if(req_desc.get()==nullptr)
                 {
-                    LCZ_ERROR("构造请求描述对象失败！");
-                    if (err) *err = RpcError::SERVICE_ERROR;
                     return false;
                 }
 
@@ -161,11 +161,9 @@ namespace lcz_rpc
                       RpcError *err = nullptr, std::chrono::milliseconds timeout = std::chrono::seconds(5))
             {
                 if (!conn) { if (err) *err = RpcError::CONN_CLOSED; return false; }
-                ReqDescribe::ptr req_desc=newDesc(req,ReqType::CALLBACK,cb);
+                ReqDescribe::ptr req_desc=newDesc(req,ReqType::CALLBACK,err,cb);
                 if(req_desc.get()==nullptr)
                 {
-                    LCZ_ERROR("构造请求描述对象失败！");
-                    if (err) *err = RpcError::SERVICE_ERROR;
                     return false;
                 }
                 armTimer(conn, req_desc, timeout);
@@ -181,9 +179,14 @@ namespace lcz_rpc
             }
             private:
             // 创建并注册新的请求描述到映射表，供后续查找和响应匹配
-            ReqDescribe::ptr newDesc(const BaseMessage::ptr& req,ReqType req_type,const ReqCallback& cb=ReqCallback())
+            ReqDescribe::ptr newDesc(const BaseMessage::ptr& req,ReqType req_type,RpcError *err,const ReqCallback& cb=ReqCallback())
             {
                 std::unique_lock<std::mutex> lock(_pending->mutex);
+                if (_pending->requests.size() >= _max_pending) {
+                    if (err) *err = RpcError::BACKOFF;
+                    return nullptr;
+                }
+                if (err) *err = RpcError::SERVICE_ERROR;
                 ReqDescribe::ptr req_desc=std::make_shared<ReqDescribe>();
                 req_desc->reqtype=req_type;
                 req_desc->request=req;
