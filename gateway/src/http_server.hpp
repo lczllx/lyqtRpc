@@ -24,6 +24,8 @@
 #include "Buffer.hpp"
 #include "CallbackTypes.hpp"
 #include <string>
+#include <string_view>
+#include <charconv>
 #include <map>
 #include <cstring>
 #include <strings.h> // strcasecmp
@@ -80,24 +82,15 @@ namespace lcz_gateway
         void stop() { _server.Stop(); }   // 线程安全，唤醒 Start() 返回
 
     private:
-        // 从 Buffer 读一行（去掉结尾 \r\n 或 \n）。
-        // 行不完整（没有换行符）返回 false 且不消费任何字节，等下次 onMessage。
-        // dlmuduo 的 FindcrLf() 返回指向 '\n' 的指针（不含行首），与 muduo findCRLF()
-        // 返回 '\r' 不同，故这里单独封装以统一剥离行尾。
-        static bool readLine(Buffer *buf, std::string *line)
+        // 只移动本次解析的视图，半包返回时原始 Buffer 保持不变。
+        static bool readLine(std::string_view &input, std::string *line)
         {
-            char *lf = buf->FindcrLf();
-            if (!lf)
-                return false; // 行不完整，等下次 onMessage
-
-            const char *rp = buf->GetReadPtr();
-            size_t raw_len = static_cast<size_t>(lf - rp); // 到 '\n' 之前的字节数（含可能的前置 '\r'）
-            size_t content_len = raw_len;
-            if (content_len > 0 && rp[content_len - 1] == '\r')
-                --content_len; // 去掉 '\r'
-
-            line->assign(rp, content_len);
-            buf->MoveReadoffset(static_cast<uint64_t>(raw_len + 1)); // 消费行内容 + '\n'（含 '\r'）
+            auto lf = input.find('\n');
+            if (lf == input.npos) return false;
+            auto value = input.substr(0, lf);
+            if (value.ends_with('\r')) value.remove_suffix(1);
+            line->assign(value);
+            input.remove_prefix(lf + 1);
             return true;
         }
 
@@ -109,9 +102,15 @@ namespace lcz_gateway
         void onMessage(const PtrConnection &conn, Buffer *buf)
         {
             // ---- 请求行：METHOD SP PATH SP HTTP/1.x CRLF ----
+            constexpr size_t max_header = 64 * 1024;
+            std::string_view input(buf->GetReadPtr(), buf->ReadableBytes());
+            auto header = input.substr(0, max_header);
+            auto incomplete = [&] {
+                if (input.size() >= max_header) conn->Shutdown();
+            };
             std::string request_line;
-            if (!readLine(buf, &request_line))
-                return; // 行不完整，等下次 onMessage
+            if (!readLine(header, &request_line))
+                return incomplete();
 
             HttpReq req;
             size_t sp1 = request_line.find(' ');
@@ -125,12 +124,13 @@ namespace lcz_gateway
             req.path = request_line.substr(sp1 + 1, sp2 - sp1 - 1);
 
             // ---- 头部行：Key: Value CRLF ... 空行 CRLF 表示头结束 ----
-            int content_length = 0;
+            size_t content_length = 0;
+            bool has_length = false;
             for (;;)
             {
                 std::string line;
-                if (!readLine(buf, &line))
-                    return; // 不完整
+                if (!readLine(header, &line))
+                    return incomplete();
 
                 if (line.empty())
                     break; // 空行 = 头结束标志
@@ -151,29 +151,21 @@ namespace lcz_gateway
                 req.headers[key] = val;
                 // 合并不区分大小写：Content-Length / content-length 均命中
                 if (strcasecmp(key.c_str(), "Content-Length") == 0)
-                    content_length = std::stoi(val);
+                {
+                    auto end = val.data() + val.size();
+                    auto [pos, ec] = std::from_chars(val.data(), end, content_length);
+                    if (has_length || ec != std::errc{} || pos != end || content_length > 10 * 1024 * 1024)
+                        return conn->Shutdown();
+                    has_length = true;
+                }
+                if (strcasecmp(key.c_str(), "Transfer-Encoding") == 0)
+                    return conn->Shutdown(); // 不支持 chunked
             }
 
-            // ---- Body：按 Content-Length 精确读取 ----
-            // Content-Length 是唯一支持的 body 定界方式——不实现 chunked
-            // (Transfer-Encoding: chunked) 和 Connection: keep-alive，
-            // 理由：API 网关的典型上游是 curl / axios / Postman / 微服务，
-            // 这些客户端发 JSON 时都会带 Content-Length，chunked 仅在流式上传场景出现，
-            // 网关暂不覆盖。
-            if (content_length > 0)
-            {
-                if (content_length > 10 * 1024 * 1024)
-                { // 10 MB 硬上限
-                    conn->Shutdown();
-                    return;
-                }
-                // dlmuduo Buffer 可能分包到达——ReadableBytes() < content_length
-                // 时直接 return，dlmuduo 下次 onMessage 时 buf 里已有新字节
-                if (buf->ReadableBytes() < static_cast<size_t>(content_length))
-                    return; // 数据不完整，等下次
-                req.body.assign(buf->GetReadPtr(), static_cast<size_t>(content_length));
-                buf->MoveReadoffset(static_cast<uint64_t>(content_length));
-            }
+            size_t header_size = header.data() - input.data();
+            if (input.size() - header_size < content_length) return;
+            req.body.assign(input.data() + header_size, content_length);
+            buf->MoveReadoffset(header_size + content_length);
 
             // ---- 调用户回调，填充响应 ----
             HttpResp resp;
