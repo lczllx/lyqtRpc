@@ -473,20 +473,22 @@ namespace lcz_rpc
 
            bool connectFor(std::chrono::milliseconds timeout)
            {
+               if (_baceloop->IsInLoop()) return connected();
                std::lock_guard<std::mutex> attempt(_connect_mutex);
                if (connected()) return true;
                _client.connect();
                std::unique_lock<std::mutex> lock(_conn_mutex);
-               if (_connected.wait_for(lock, timeout, [this] { return !!_connection; }))
+               if (_connected.wait_until(lock, std::chrono::system_clock::now() + timeout,
+                                         [this] { return !!_connection; }))
                    return true;
                lock.unlock();
 
                // 等待 loop 完成清理，避免旧连接任务影响下一次 connect。
-               std::promise<void> stopped;
-               auto done = stopped.get_future();
-               _baceloop->TasksInLoop([this, &stopped] {
+               auto stopped = std::make_shared<std::promise<void>>();
+               auto done = stopped->get_future();
+               _baceloop->TasksInLoop([this, stopped] {
                    _client.stop();
-                   stopped.set_value();
+                   stopped->set_value();
                });
                done.wait();
                return false;
