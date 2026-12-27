@@ -30,6 +30,14 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Check release tag against the package version
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("rpc/vcpkg.json"))["version"])')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version"
+            exit 1
+          fi
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -64,15 +72,9 @@ jobs:
 
       - name: Package binaries
         run: |
-          # 二进制包含静态链接的 dlmuduo 和 GoogleTest，随包保留许可声明。
-          mkdir -p rpc/build/licenses
-          cp LICENSE rpc/build/LICENSE
-          cp rpc/muduo/LICENSE rpc/build/licenses/dlmuduo.txt
-          for pkg in libgtest-dev libprotobuf-dev libjsoncpp-dev libcurl4-openssl-dev; do
-            cp "/usr/share/doc/$pkg/copyright" "rpc/build/licenses/$pkg.txt"
-          done
+          bash autobuild/package_notices.sh rpc/build zip
           cd rpc/build
-          zip -r "${GITHUB_WORKSPACE}/lcz-rpc-${{ github.ref_name }}-linux-x64-binaries.zip" bin LICENSE licenses
+          zip -r "$GITHUB_WORKSPACE/lcz-rpc-$GITHUB_REF_NAME-linux-x64-binaries.zip" bin LICENSE THIRD_PARTY_NOTICES.md licenses
           ls -la "${GITHUB_WORKSPACE}"/lcz-rpc-*.zip
 
       - name: Create GitHub Release

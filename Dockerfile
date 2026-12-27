@@ -42,7 +42,7 @@ COPY gateway/ /src/gateway/
 RUN if [ ! -f /src/rpc/muduo/CMakeLists.txt ]; then \
         echo ">>> dlmuduo 子模块未初始化，自动拉取..."; \
         mkdir -p /src/rpc/muduo && \
-        wget -qO- https://github.com/lczllx/dlmuduo/archive/dac8809cd5573d13f4d0f4dbca7f406537d2be9e.tar.gz | \
+        wget -qO- https://github.com/lczllx/dlmuduo/archive/46ab31888368052f4b726d39d691233fbd5ccb9b.tar.gz | \
         tar -xz --strip-components=1 -C /src/rpc/muduo && \
         echo ">>> dlmuduo 拉取完成"; \
     fi
@@ -53,6 +53,11 @@ RUN cmake --preset system -B build \
     -DLCZ_RPC_BUILD_GATEWAY=ON \
     -DLCZ_RPC_BUILD_TESTS=OFF
 RUN cmake --build build -j$(nproc)
+
+WORKDIR /src
+COPY LICENSE THIRD_PARTY_NOTICES.md ./
+COPY autobuild/package_notices.sh autobuild/
+RUN bash autobuild/package_notices.sh /notices docker
 
 # ---------- 阶段 2：运行 ----------
 FROM ubuntu:22.04
@@ -68,6 +73,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=builder /notices/ /opt/rpc/
 COPY --from=builder /src/rpc/build/bin /opt/rpc/bin
 
 WORKDIR /opt/rpc
