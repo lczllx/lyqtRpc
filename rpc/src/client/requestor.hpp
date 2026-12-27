@@ -12,6 +12,7 @@
 #include "general/log_system/lcz_log.h"
 #include "general/dispacher.hpp"
 #include<future>
+#include <vector>
 #include<functional>
 #include<chrono>
 #include "general/publicconfig.hpp"
@@ -62,6 +63,25 @@ namespace lcz_rpc
                     desc->callback(msg);
             }
 
+            // 只处理当前连接的请求。响应或定时器已取走的描述不能再次完成。
+            void onDisconnect(const BaseConnection::ptr& conn)
+            {
+                if (!conn) return;
+                std::vector<ReqDescribe::ptr> affected;
+                {
+                    std::lock_guard<std::mutex> lock(_pending->mutex);
+                    for (const auto &[id, desc] : _pending->requests)
+                        if (desc->connection.lock() == conn) affected.push_back(desc);
+                }
+                for (auto &desc : affected)
+                {
+                    auto id = desc->request->rid();
+                    if (!take(_pending, id, desc)) continue;
+                    cancelTimer(desc);
+                    completeError(desc, id, RespCode::CONNECTION_CLOSED);
+                }
+            }
+
             void onTimeout(const std::string& id)
             {
                 expire(_pending, id);
@@ -73,16 +93,21 @@ namespace lcz_rpc
             {
                 auto desc = take(pending, id, expected);
                 if (!desc) return;
+                completeError(desc, id, RespCode::TIMEOUT);
+            }
+
+            static void completeError(const ReqDescribe::ptr& desc, const std::string& id, RespCode code)
+            {
                 BaseMessage::ptr msg;
                 if (dynamic_cast<ProtoRpcRequest*>(desc->request.get())) {
                     auto resp = MessageFactory::create<ProtoRpcResponse>();
                     resp->setId(id);
-                    resp->setRcode(RespCode::TIMEOUT);
+                    resp->setRcode(code);
                     msg = resp;
                 } else {
                     auto resp = MessageFactory::create<RpcResponse>();
                     resp->setId(id);
-                    resp->setRcode(RespCode::TIMEOUT);
+                    resp->setRcode(code);
                     msg = resp;
                 }
                 if (desc->reqtype == ReqType::ASYNC)

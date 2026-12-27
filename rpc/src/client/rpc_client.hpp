@@ -260,6 +260,9 @@ namespace lcz_rpc
                     auto msg_cb = std::bind(&Dispacher::onMessage, _dispacher.get(), std::placeholders::_1, std::placeholders::_2);
                     _rpc_client = lcz_rpc::ClientFactory::create(ip, port);
                     _rpc_client->setMessageCallback(msg_cb);
+                    _rpc_client->setCloseCallback([req = _requestor](const BaseConnection::ptr &conn) {
+                        req->onDisconnect(conn);
+                    });
                     _rpc_client->connect();
                 }
 
@@ -506,6 +509,9 @@ namespace lcz_rpc
                 auto msg_cb = std::bind(&Dispacher::onMessage, _dispacher.get(), std::placeholders::_1, std::placeholders::_2);
                 BaseClient::ptr client = lcz_rpc::ClientFactory::create(host.first, host.second);
                 client->setMessageCallback(msg_cb);
+                client->setCloseCallback([req = _requestor](const BaseConnection::ptr &conn) {
+                    req->onDisconnect(conn);
+                });
                 // client->setConnectionCallback(onConnection);
                 client->connect();
 
