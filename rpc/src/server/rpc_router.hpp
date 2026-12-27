@@ -272,13 +272,18 @@ namespace lcz_rpc{
                 const std::string& req_id = req->rid();
                 // 生成子 span：parent = 收到的 span_id，本跳 span = 新 uuid；离开函数自动打印耗时
                 ServerSpan span(req->trace_id(), req->span_id(), method);
-                auto it = _handlers.find(method);
-                if (it == _handlers.end()) {
+                std::shared_ptr<HandlerFn> handler;
+                {
+                    std::lock_guard<std::mutex> lock(_handlers_mutex);
+                    auto it = _handlers.find(method);
+                    if (it != _handlers.end()) handler = it->second;
+                }
+                if (!handler) {
                     LCZ_ERROR("Proto method not found: %s", method.c_str());
                     sendProtoResponse(conn, req_id, RespCode::SERVICE_NOT_FOUND, "");
                     return;
                 }
-                it->second(conn, body, req_id);
+                (*handler)(conn, body, req_id);
             }
             // 注册纯 Proto 方法：handler(conn, const Req&, Resp*)，热路径零 JSON
             // 将类型化 handler 包装为统一签名的 lambda：body 解包 → Req → handler → Resp → 序列化 → 发送
@@ -287,7 +292,7 @@ namespace lcz_rpc{
                 std::function<void(const BaseConnection::ptr&, const Req&, Resp*)> handler)
             {
                 std::string method_copy = method;  // 按值捕获，避免 lambda 持有悬空引用
-                _handlers[method] = [handler, method_copy](const BaseConnection::ptr& conn,
+                auto fn = [handler, method_copy](const BaseConnection::ptr& conn,
                     const std::string& body, const std::string& req_id) {
                     Req req;
                     if (!req.ParseFromString(body)) {
@@ -315,6 +320,9 @@ namespace lcz_rpc{
                     }
                     sendProtoResponse(conn, req_id, RespCode::SUCCESS, resp_body);
                 };
+                auto next = std::make_shared<HandlerFn>(std::move(fn));
+                std::lock_guard<std::mutex> lock(_handlers_mutex);
+                _handlers[method].swap(next);
             }
             static void sendProtoResponse(const BaseConnection::ptr& conn, const std::string& req_id,
                 RespCode rcode, const std::string& body, int64_t retry_after_ms = 0)
@@ -329,7 +337,8 @@ namespace lcz_rpc{
             }
         private:
             using HandlerFn = std::function<void(const BaseConnection::ptr&, const std::string& body, const std::string& req_id)>;
-            std::unordered_map<std::string, HandlerFn> _handlers;
+            std::mutex _handlers_mutex;
+            std::unordered_map<std::string, std::shared_ptr<HandlerFn>> _handlers;
             TokenBucket::ptr _rate_limiter;
         };
     }

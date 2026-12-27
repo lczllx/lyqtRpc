@@ -1,4 +1,5 @@
 // RpcRouter 单元测试：ServiceDescribe/ServiceFactory/ServiceManager + JSON/Proto 路由派发
+#include <thread>
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>
@@ -308,4 +309,22 @@ TEST(ProtoRpcRouterTest, HandlerExceptionReturnsInternalError)
     ASSERT_EQ(conn->sent.size(), 1u);
     auto resp = std::dynamic_pointer_cast<ProtoRpcResponse>(conn->sent[0]);
     EXPECT_EQ(resp->rcode(), RespCode::INTERNAL_ERROR);
+}
+
+TEST(ProtoRpcRouterTest, ConcurrentReplacement)
+{
+    ProtoRpcRouter router;
+    auto install = [&] {
+        router.registerProtoHandler<lcz_rpc::proto::RpcRequestEnvelope, lcz_rpc::proto::RpcResponseEnvelope>(
+            "echo", [](const auto &, const auto &, auto *) {});
+    };
+    install();
+    std::jthread writer([&] { for (int i = 0; i < 100; ++i) install(); });
+    auto conn = std::make_shared<RecordingConnection>();
+    auto req = MessageFactory::create<ProtoRpcRequest>();
+    req->setMethod("echo");
+    for (int i = 0; i < 100; ++i) router.onProtoRequest(conn, req);
+    ASSERT_EQ(conn->sent.size(), 100u);
+    for (auto &msg : conn->sent)
+        EXPECT_EQ(std::dynamic_pointer_cast<ProtoRpcResponse>(msg)->rcode(), RespCode::SUCCESS);
 }
