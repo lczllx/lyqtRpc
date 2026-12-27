@@ -23,6 +23,8 @@ Author: lczllx · Language: C++20 · Network: dlmuduo · Transport: TCP & SHM (b
 
 ## Performance: lyqtRpc vs brpc
 
+For new measurements, use the [TCP and SHM median runner](docs/benchmark/reproduce.md). Report these separately from the historical best runs below.
+
 Test environment: 4C8G cloud VM, Ubuntu 22.04, g++ 11.4.0, all Protobuf, echo payload. brpc 1.17.0.
 
 Method: the brpc column takes the median of its per-second samples (`-connection_type=single`, `pooled` for the 4-thread row); that output carries only mean latency, so the brpc P99 cells are left blank. The lyqtRpc columns are 30-second steady-state runs on the same host: the **chenshuo muduo** columns predate the migration to dlmuduo, and the **dlmuduo** columns take the best (highest-QPS) run measured for each cell, with both the host and network-library root loggers set to FATAL (the network library's default DEBUG level writes one line per poll).
@@ -175,6 +177,8 @@ cmake --build build -j$(nproc)
 ```
 
 **Unit tests**: add `-DLCZ_RPC_BUILD_TESTS=ON` (needs `libgtest-dev`), then run `./build/bin/lcz_rpc_unit_tests`.
+
+Download the [coverage report](docs/en/coverage.md) from CI or run `bash autobuild/coverage.sh`.
 
 ### 2. vcpkg (zero apt deps, cross-platform)
 

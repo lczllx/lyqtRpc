@@ -261,6 +261,20 @@ jobs:
           wait 2>/dev/null || true
           exit $FAIL
 
+      - name: Check benchmark aggregation (smoke only)
+        run: |
+          bin=rpc/build/bin
+          "$bin/benchmark_server" 38889 0 8080 0 0 & tcp=$!
+          "$bin/shm_benchmark_proto_server" & shm=$!
+          trap 'kill "$tcp" "$shm" 2>/dev/null || true' EXIT
+          sleep 1
+          kill -0 "$tcp" "$shm"
+          python3 rpc/example/benchmark/proto_medians.py "$RUNNER_TEMP/echo" --build rpc/build --port 38889 --seconds 1 --reps 3
+          test "$(wc -l < "$RUNNER_TEMP/echo/runs.csv")" -eq 7
+          for meta in docs/benchmark/*.csv.meta.txt; do
+            python3 rpc/example/shm/summarize_matrix.py "${meta%.meta.txt}" > "$RUNNER_TEMP/summary.csv"
+          done
+
   # 验证仓库根 Dockerfile 能构建（与上面并行，不推镜像到仓库）
   docker-image:
     runs-on: ubuntu-22.04
@@ -477,3 +491,30 @@ jobs:
       - name: Run libFuzzer (short smoke)
         working-directory: rpc/build-fuzz
         run: ./bin/lcz_rpc_lv_fuzzer -max_total_time=120 -print_final_stats=1
+
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Install build and coverage dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config \
+            libboost-dev libjsoncpp-dev libcurl4-openssl-dev protobuf-compiler libprotobuf-dev \
+            flatbuffers-compiler libflatbuffers-dev libgtest-dev python3-venv shellcheck
+          python3 -m venv "$RUNNER_TEMP/coverage-tools"
+          "$RUNNER_TEMP/coverage-tools/bin/pip" install gcovr==7.2
+          echo "$RUNNER_TEMP/coverage-tools/bin" >> "$GITHUB_PATH"
+      - name: Check distribution and test scripts
+        run: shellcheck --severity=error autobuild/coverage.sh autobuild/package_notices.sh autobuild/quick_build.sh rpc/tests/run_shm_soak.sh rpc/example/shm/run_shm_matrix.sh
+      - name: Run instrumented tests and generate reports
+        id: coverage
+        run: bash autobuild/coverage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpc-coverage
+          path: ${{ steps.coverage.outputs.report }}
+          if-no-files-found: error

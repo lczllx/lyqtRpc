@@ -23,6 +23,8 @@
 
 ## 性能：lyqtRpc vs brpc
 
+新测量请使用 [TCP / SHM 多轮中位数脚本](docs/benchmark/reproduce.md)，与下表的历史最佳值分开报告。
+
 测试环境：4C8G 云机, Ubuntu 22.04, g++ 11.4.0, 全部 Protobuf 序列化, echo 字符串回显。brpc 1.17.0。
 
 测试方法：brpc 侧为逐秒采样取中位数（`-connection_type=single`，4 线程为 `pooled`），其输出只有平均延迟，故 P99 留空。lyqtRpc 各列均为同一台机器上的 30 秒稳态压测：**chenshuo muduo** 两列测于迁移到 dlmuduo 之前，**dlmuduo** 两列取各格 QPS 最高的一次实测，测量时宿主与网络库的 root logger 均设为 FATAL（网络库默认 DEBUG 级别每次 poll 打一行）。
@@ -175,6 +177,8 @@ cmake --build build -j$(nproc)
 ```
 
 **运行单测**：加 `-DLCZ_RPC_BUILD_TESTS=ON`（需已安装 `libgtest-dev`），构建后 `./build/bin/lcz_rpc_unit_tests`。
+
+[覆盖率报告](docs/en/coverage.md) 可通过 CI 下载，也可运行 `bash autobuild/coverage.sh` 生成。
 
 ### 2. vcpkg（零 apt 依赖、跨平台）
 
