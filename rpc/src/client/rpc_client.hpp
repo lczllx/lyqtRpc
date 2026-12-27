@@ -287,6 +287,10 @@ namespace lcz_rpc
                 std::unordered_set<HostInfo, HostInfoHash> tried;
                 for (int attempt = 0; ; ++attempt)
                 {
+                    if (attempt > 0) {
+                        static auto &retries = METRICS_COUNTER("rpc_client_retries_total", "RPC retry attempts", {});
+                        retries.inc();
+                    }
                     const HostDetail *detail = pickUntriedCandidate(candidates, tried);
                     if (detail == nullptr) return false;
                     HostInfo host = detail->host;
@@ -333,6 +337,10 @@ namespace lcz_rpc
                 std::unordered_set<HostInfo, HostInfoHash> tried;
                 for (int attempt = 0; ; ++attempt)
                 {
+                    if (attempt > 0) {
+                        static auto &retries = METRICS_COUNTER("rpc_client_retries_total", "RPC retry attempts", {});
+                        retries.inc();
+                    }
                     const HostDetail *detail = pickUntriedCandidate(candidates, tried);
                     if (detail == nullptr) return false;
                     HostInfo host = detail->host;
@@ -358,8 +366,7 @@ namespace lcz_rpc
                             ? std::chrono::seconds(5)
                             : std::chrono::milliseconds(_retry_config.retry_timeout_ms);
                         RpcCaller::RpcAsyncRespose fut;
-                        std::string rid;
-                        bool sent = _caller->call(conn, method_name, params, fut, &err, &rid);
+                        bool sent = _caller->call(conn, method_name, params, fut, &err);
                         if (sent && fut.wait_for(timeout) == std::future_status::ready)
                         {
                             // 就绪：成功 value 或业务错误 exception 都交给调用方，不再重试
@@ -369,7 +376,7 @@ namespace lcz_rpc
                         // sent==false：err 已由 call 填充（熔断拒绝=CIRCUIT_OPEN，
                         // 发送失败=CONN_CLOSED，本地队列满=BACKOFF）
                         // 未就绪：超时，需要换 host 重试
-                        if (sent) { _requestor->cancel(rid); err = RpcError::TIMEOUT; }
+                        if (sent) err = RpcError::TIMEOUT;
                     }
                     if (!isRetryable(err) || attempt >= _retry_config.max_retries) return false;
                     LCZ_WARN("RPC 异步调用失败 method=%s err=%d，第 %d 次重试", method_name.c_str(), static_cast<int>(err), attempt + 1);
@@ -412,6 +419,10 @@ namespace lcz_rpc
                 std::unordered_set<HostInfo, HostInfoHash> tried;
                 for (int attempt = 0; ; ++attempt)
                 {
+                    if (attempt > 0) {
+                        static auto &retries = METRICS_COUNTER("rpc_client_retries_total", "RPC retry attempts", {});
+                        retries.inc();
+                    }
                     const HostDetail *detail = pickUntriedCandidate(candidates, tried);
                     if (detail == nullptr) return false;
                     HostInfo host = detail->host;
