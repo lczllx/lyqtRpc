@@ -286,6 +286,7 @@ namespace lcz_rpc
             [[nodiscard]] bool call(const std::string &method_name, const Json::Value &params, Json::Value &result, const std::string &key = {})
             {
                 RpcError err = RpcError::OK;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                 std::vector<HostDetail> candidates;
                 if (!getCandidates(method_name, key, candidates)) return false;
                 std::unordered_set<HostInfo, HostInfoHash> tried;
@@ -315,15 +316,19 @@ namespace lcz_rpc
                     else
                     {
                         // 首次 5s 超时，重试尝试用更短超时，快速换 host 重发
-                        auto timeout = (attempt == 0)
-                            ? std::chrono::seconds(5)
-                            : std::chrono::milliseconds(_retry_config.retry_timeout_ms);
+                        auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - std::chrono::steady_clock::now());
+                        if (attempt > 0)
+                            timeout = std::min(timeout, std::chrono::milliseconds(_retry_config.retry_timeout_ms));
+                        if (timeout.count() <= 0) return false;
                         ok = _caller->call(conn, method_name, params, result, &err, timeout);
                     }
                     if (ok) return true;
                     if (!isRetryable(err) || attempt >= _retry_config.max_retries) return false;
                     LCZ_WARN("RPC 调用失败 method=%s err=%d，第 %d 次重试", method_name.c_str(), static_cast<int>(err), attempt + 1);
-                    std::this_thread::sleep_for(backoffDelayMs(_retry_config, attempt));
+                    auto delay = backoffDelayMs(_retry_config, attempt);
+                    if (delay >= deadline - std::chrono::steady_clock::now()) return false;
+                    std::this_thread::sleep_for(delay);
                 }
             }
             // 异步 RPC 调用，通过 future 获取结果（带指数退避重试）
@@ -332,6 +337,7 @@ namespace lcz_rpc
             [[nodiscard]] bool call(const std::string &method_name, Json::Value &params, RpcCaller::RpcAsyncRespose &result, const std::string &key = {})
             {
                 RpcError err = RpcError::OK;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                 std::vector<HostDetail> candidates;
                 if (!getCandidates(method_name, key, candidates)) return false;
                 std::unordered_set<HostInfo, HostInfoHash> tried;
@@ -358,9 +364,11 @@ namespace lcz_rpc
                     else
                     {
                         // 首次 5s 超时，重试尝试用更短超时，快速换 host 重发
-                        auto timeout = (attempt == 0)
-                            ? std::chrono::seconds(5)
-                            : std::chrono::milliseconds(_retry_config.retry_timeout_ms);
+                        auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - std::chrono::steady_clock::now());
+                        if (attempt > 0)
+                            timeout = std::min(timeout, std::chrono::milliseconds(_retry_config.retry_timeout_ms));
+                        if (timeout.count() <= 0) return false;
                         RpcCaller::RpcAsyncRespose fut;
                         std::string rid;
                         bool sent = _caller->call(conn, method_name, params, fut, &err, &rid);
@@ -377,7 +385,9 @@ namespace lcz_rpc
                     }
                     if (!isRetryable(err) || attempt >= _retry_config.max_retries) return false;
                     LCZ_WARN("RPC 异步调用失败 method=%s err=%d，第 %d 次重试", method_name.c_str(), static_cast<int>(err), attempt + 1);
-                    std::this_thread::sleep_for(backoffDelayMs(_retry_config, attempt));
+                    auto delay = backoffDelayMs(_retry_config, attempt);
+                    if (delay >= deadline - std::chrono::steady_clock::now()) return false;
+                    std::this_thread::sleep_for(delay);
                 }
             }
             // 回调式 RPC 调用（无重试，但按候选顺序跳过不可用主机）
@@ -411,6 +421,7 @@ namespace lcz_rpc
                            const std::string &key = {})
             {
                 RpcError err = RpcError::OK;
+                const auto deadline = std::chrono::steady_clock::now() + timeout;
                 std::vector<HostDetail> candidates;
                 if (!getCandidates(method_name, key, candidates)) return false;
                 std::unordered_set<HostInfo, HostInfoHash> tried;
@@ -428,6 +439,7 @@ namespace lcz_rpc
                     }
                     auto conn = client->connection();
                     bool ok;
+                    std::chrono::milliseconds retry_after{0};
                     if (!conn)
                     {
                         LCZ_ERROR("连接已断开，服务调用失败：%s", method_name.c_str());
@@ -439,9 +451,11 @@ namespace lcz_rpc
                     else
                     {
                         // 首次用调用方传入的 timeout，重试尝试用更短超时，快速换 host 重发
-                        auto attempt_timeout = (attempt == 0)
-                            ? timeout
-                            : std::chrono::milliseconds(_retry_config.retry_timeout_ms);
+                        auto attempt_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - std::chrono::steady_clock::now());
+                        if (attempt > 0)
+                            attempt_timeout = std::min(attempt_timeout, std::chrono::milliseconds(_retry_config.retry_timeout_ms));
+                        if (attempt_timeout.count() <= 0) return false;
                         // ---- Prometheus 客户端指标埋点 ----
                         // onClientSend: rpc_client_requests_total +1、in-flight 并发 +1
                         // onClientRecv: RTT 入直方图、并发 -1、失败时按具体错误类型计数
@@ -450,7 +464,7 @@ namespace lcz_rpc
                         auto t1 = std::chrono::steady_clock::now();
                         lcz_rpc::metrics::MetricHooks::onClientSend(method_name);
                         std::string error_code;
-                        ok = _caller->call_proto(conn, method_name, req, resp, attempt_timeout, &error_code, &err);
+                        ok = _caller->call_proto(conn, method_name, req, resp, attempt_timeout, &error_code, &err, &retry_after);
                         auto t2 = std::chrono::steady_clock::now();
                         double lat = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
                         lcz_rpc::metrics::MetricHooks::onClientRecv(method_name, lat, error_code);
@@ -458,7 +472,9 @@ namespace lcz_rpc
                     if (ok) return true;
                     if (!isRetryable(err) || attempt >= _retry_config.max_retries) return false;
                     LCZ_WARN("RPC call_proto 调用失败 method=%s err=%d，第 %d 次重试", method_name.c_str(), static_cast<int>(err), attempt + 1);
-                    std::this_thread::sleep_for(backoffDelayMs(_retry_config, attempt));
+                    auto delay = std::max(retry_after, backoffDelayMs(_retry_config, attempt));
+                    if (delay >= deadline - std::chrono::steady_clock::now()) return false;
+                    std::this_thread::sleep_for(delay);
                 }
             }
 
