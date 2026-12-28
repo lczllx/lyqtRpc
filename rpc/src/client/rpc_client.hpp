@@ -232,9 +232,10 @@ namespace lcz_rpc
             using ptr = std::shared_ptr<RpcClient>;
             ~RpcClient()
             {
-                if (_rpc_client) {
-                    _rpc_client->shutdown();
-                }
+                // 先停止下线通知，再关闭业务连接，最后才释放消息派发器。
+                _discover_client.reset();
+                _rpc_clients.clear();
+                _rpc_client.reset();
             }
             // enablediscover 是否开启服务发现
             RpcClient(bool enablediscover, const std::string &ip, int port)
