@@ -36,7 +36,7 @@ namespace lcz_rpc
                 ReqCallback callback;
                 std::promise<BaseMessage::ptr> response;
                 BaseMessage::ptr request;
-                TimerId timer_id;  // 超时定时器 ID（用于取消定时器）
+                BaseConnection::CancelTimer cancel_timer;
                 std::weak_ptr<BaseConnection> connection;
             };
         private:
@@ -236,24 +236,22 @@ namespace lcz_rpc
             void armTimer(const BaseConnection::ptr& conn, const ReqDescribe::ptr& desc,
                           std::chrono::milliseconds timeout)
             {
-                auto *tcp = dynamic_cast<MuduoConnection*>(conn.get());
-                if (!tcp || !tcp->getLoop()) return;
                 std::weak_ptr<Pending> weak = _pending;
-                std::lock_guard<std::mutex> lock(_pending->mutex);
-                desc->connection = conn;
-                desc->timer_id = tcp->getLoop()->runAfter(timeout.count() / 1000.0,
+                auto cancel = conn->scheduleTimeout(timeout,
                     [weak, request = std::weak_ptr<ReqDescribe>(desc), id = desc->request->rid()] {
                         auto pending = weak.lock();
                         auto expected = request.lock();
                         if (pending && expected) expire(pending, id, expected);
                     });
+                std::lock_guard<std::mutex> lock(_pending->mutex);
+                desc->connection = conn;
+                desc->cancel_timer = std::move(cancel);
             }
 
             static void cancelTimer(const ReqDescribe::ptr& desc)
             {
                 auto conn = desc->connection.lock();
-                auto *tcp = dynamic_cast<MuduoConnection*>(conn.get());
-                if (tcp && tcp->getLoop()) tcp->getLoop()->cancel(desc->timer_id);
+                if (conn && desc->cancel_timer) desc->cancel_timer();
             }
         };
     }
