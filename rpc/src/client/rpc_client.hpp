@@ -493,8 +493,12 @@ namespace lcz_rpc
             // 收到 OFFLINE 通知时：连接池移除 → 熔断器清理
             void delClient(const HostInfo &host)
             {
-                std::unique_lock<std::mutex> lock(_mutex);
-                _rpc_clients.erase(host);
+                BaseClient::ptr retired;
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    auto node = _rpc_clients.extract(host);
+                    if (!node.empty()) retired = std::move(node.mapped());
+                }
                 _breaker->removeHost(hostKey(host));
             }
             // 创建新连接（阻塞建连）并原子插入连接池。
