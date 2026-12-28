@@ -54,6 +54,7 @@ namespace lcz_rpc {
     public:
         using ptr = std::shared_ptr<BaseProtocol>;
         // 判断是否能处理缓冲区数据
+        virtual bool invalidLength(const BaseBuffer::ptr &) { return false; }
         virtual bool canProcessed(const BaseBuffer::ptr &buf) = 0;
         // 处理消息
         virtual bool onMessage(const BaseBuffer::ptr &buf, BaseMessage::ptr &msg) = 0;

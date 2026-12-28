@@ -420,6 +420,7 @@ namespace lcz_rpc
                     if (it != _method_host.end())
                     {
                         it->second->removeHost(req->host());
+                        lock.unlock();
                         _offline_cb(req->host());//删除连接池的连接
                     }
                     else

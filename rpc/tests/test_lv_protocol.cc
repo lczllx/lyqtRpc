@@ -166,3 +166,15 @@ TEST(LVProtocol, TwoConsecutiveFrames) {
   ASSERT_NE(r2.get(), nullptr);
   EXPECT_EQ(r2->rid(), "b");
 }
+
+TEST(LVProtocol, InvalidPrefixDoesNotConsumeData) {
+  LVProtocol proto;
+  for (int len : {-1, 0, 1, 7, 10 * 1024 * 1024}) {
+    auto net = htonl(len);
+    auto buf = std::make_shared<StringBuffer>(std::string(reinterpret_cast<char *>(&net), 4));
+    EXPECT_TRUE(proto.invalidLength(buf));
+    lcz_rpc::BaseMessage::ptr msg;
+    EXPECT_FALSE(proto.onMessage(buf, msg));
+    EXPECT_EQ(buf->readableSize(), 4u);
+  }
+}
