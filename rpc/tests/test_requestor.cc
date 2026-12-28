@@ -155,3 +155,16 @@ TEST(RequestorTest, CallbackExpiresOnceAndReleasesState)
     EXPECT_EQ(calls, 10000);
     EXPECT_EQ(req.pendingCount(), 0u);
 }
+
+TEST(RequestorTest, RejectOverCapacityAndReuseSlot)
+{
+    auto conn = std::make_shared<FakeConnection>();
+    Requestor req(1);
+    Requestor::AsyncResponse first, second;
+    auto err = lcz_rpc::RpcError::OK;
+    ASSERT_TRUE(req.send(conn, makeRpcRequest("a"), first));
+    EXPECT_FALSE(req.send(conn, makeRpcRequest("b"), second, std::chrono::seconds(1), &err));
+    EXPECT_EQ(err, lcz_rpc::RpcError::BACKOFF);
+    req.cancel("a");
+    EXPECT_TRUE(req.send(conn, makeRpcRequest("b"), second));
+}
