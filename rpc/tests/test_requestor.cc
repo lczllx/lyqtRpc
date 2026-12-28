@@ -140,3 +140,18 @@ TEST(RequestorTest, CallbackSendInvokesOnResponse)
     EXPECT_TRUE(called);
     EXPECT_EQ(got_rid, "rid-3");
 }
+
+TEST(RequestorTest, CallbackExpiresOnceAndReleasesState)
+{
+    auto conn = std::make_shared<FakeConnection>();
+    Requestor req;
+    int calls = 0;
+    for (int i = 0; i < 10000; ++i) {
+        auto msg = makeRpcRequest(std::to_string(i));
+        ASSERT_TRUE(req.send(conn, msg, [&](const BaseMessage::ptr &) { ++calls; }));
+        req.onTimeout(msg->rid());
+        req.onResponse(conn, msg);
+    }
+    EXPECT_EQ(calls, 10000);
+    EXPECT_EQ(req.pendingCount(), 0u);
+}

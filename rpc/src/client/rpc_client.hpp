@@ -232,9 +232,10 @@ namespace lcz_rpc
             using ptr = std::shared_ptr<RpcClient>;
             ~RpcClient()
             {
-                if (_rpc_client) {
-                    _rpc_client->shutdown();
-                }
+                // 先停止下线通知，再关闭业务连接，最后才释放消息派发器。
+                _discover_client.reset();
+                _rpc_clients.clear();
+                _rpc_client.reset();
             }
             // enablediscover 是否开启服务发现
             RpcClient(bool enablediscover, const std::string &ip, int port)
@@ -267,8 +268,11 @@ namespace lcz_rpc
             // 注入序列化器，默认 ProtobufSerializer
             void setSerializer(std::shared_ptr<ISerializer> s)
             {
+                if (!s) return;
+                std::lock_guard<std::mutex> lock(_mutex);
+                _serializer = s;
                 if (_rpc_client) _rpc_client->setSerializer(s);
-                if (_discover_client) _discover_client->setSerializer(s);
+                for (auto &[host, client] : _rpc_clients) client->setSerializer(s);
             }
             // 在发起调用前配置，避免非幂等方法在超时后重复执行。
             void disableRetriesFor(const std::string &method)
@@ -371,7 +375,8 @@ namespace lcz_rpc
                             timeout = std::min(timeout, std::chrono::milliseconds(_retry_config.retry_timeout_ms));
                         if (timeout.count() <= 0) return false;
                         RpcCaller::RpcAsyncRespose fut;
-                        bool sent = _caller->call(conn, method_name, params, fut, &err);
+                        std::string rid;
+                        bool sent = _caller->call(conn, method_name, params, fut, &err, &rid);
                         if (sent && fut.wait_for(timeout) == std::future_status::ready)
                         {
                             // 就绪：成功 value 或业务错误 exception 都交给调用方，不再重试
@@ -381,7 +386,7 @@ namespace lcz_rpc
                         // sent==false：err 已由 call 填充（熔断拒绝=CIRCUIT_OPEN，
                         // 发送失败=CONN_CLOSED，本地队列满=BACKOFF）
                         // 未就绪：超时，需要换 host 重试
-                        if (sent) err = RpcError::TIMEOUT;
+                        if (sent) { _requestor->cancel(rid); err = RpcError::TIMEOUT; }
                     }
                     if (_no_retry.contains(method_name) || !isRetryable(err) || attempt >= _retry_config.max_retries) return false;
                     LCZ_WARN("RPC 异步调用失败 method=%s err=%d，第 %d 次重试", method_name.c_str(), static_cast<int>(err), attempt + 1);
@@ -514,8 +519,12 @@ namespace lcz_rpc
             // 收到 OFFLINE 通知时：连接池移除 → 熔断器清理
             void delClient(const HostInfo &host)
             {
-                std::unique_lock<std::mutex> lock(_mutex);
-                _rpc_clients.erase(host);
+                BaseClient::ptr retired;
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    auto node = _rpc_clients.extract(host);
+                    if (!node.empty()) retired = std::move(node.mapped());
+                }
                 _breaker->removeHost(hostKey(host));
             }
             // 创建新连接（阻塞建连）并原子插入连接池。
@@ -528,6 +537,7 @@ namespace lcz_rpc
                 client->setMessageCallback(msg_cb);
                 // client->setConnectionCallback(onConnection);
                 client->connect();
+                if (!client->connected()) return client;
 
                 BaseClient::ptr existing;
                 bool redundant = false;
@@ -541,6 +551,7 @@ namespace lcz_rpc
                     }
                     else
                     {
+                        if (_serializer) client->setSerializer(_serializer);
                         _rpc_clients[host] = client;
                     }
                 }
@@ -602,6 +613,7 @@ namespace lcz_rpc
 
         private:
             std::mutex _mutex;
+            ISerializer::ptr _serializer;
             bool _enablediscover;
             BaseClient::ptr _rpc_client;
             std::unordered_map<HostInfo, BaseClient::ptr, HostInfoHash> _rpc_clients; // 连接池（长连接），收到 OFFLINE 通知后通过 delClient 回调删除

@@ -93,7 +93,7 @@ namespace lcz_rpc
                 return true;
             }
             // 异步 RPC：通过 result future 获取结果
-            [[nodiscard]] bool call(const BaseConnection::ptr &conn, const std::string &method_name, Json::Value &params, RpcAsyncRespose &result, RpcError *err = nullptr)
+            [[nodiscard]] bool call(const BaseConnection::ptr &conn, const std::string &method_name, Json::Value &params, RpcAsyncRespose &result, RpcError *err = nullptr, std::string *rid = nullptr)
             {
                 LCZ_DEBUG("RpcCaller future call method=%s", method_name.c_str());
 
@@ -118,8 +118,9 @@ namespace lcz_rpc
                 auto json_pomise = std::make_shared<std::promise<Json::Value>>(); // 防止作用域结束销毁
                 result = json_pomise->get_future();                               /// 创建 Promise-Future 对，通过 get_future() 连接
 
-                Requestor::ReqCallback cb = std::bind(&RpcCaller::callBack, this, json_pomise, method_name,host,std::placeholders::_1);
+                Requestor::ReqCallback cb = std::bind(&RpcCaller::callBack, _breaker, json_pomise, method_name,host,std::placeholders::_1);
                 RpcError send_err = RpcError::TIMEOUT;
+                if (rid) *rid = req_msg->rid();
                 bool ret = _requestor->send(conn, std::dynamic_pointer_cast<BaseMessage>(req_msg), cb, &send_err);
                 if (!ret)
                 {
@@ -153,7 +154,7 @@ namespace lcz_rpc
                 req_msg->setSpanId(uuid());  // 根 span：当前调用跨度 ID（真实 uuid，非占位）
                 BaseMessage::ptr resp_msg;
 
-                Requestor::ReqCallback reqcb = std::bind(&RpcCaller::callBackself, this, cb,method_name,host, std::placeholders::_1);
+                Requestor::ReqCallback reqcb = std::bind(&RpcCaller::callBackself, _breaker, cb,method_name,host, std::placeholders::_1);
                 RpcError send_err = RpcError::TIMEOUT;
                 bool ret = _requestor->send(conn, std::dynamic_pointer_cast<BaseMessage>(req_msg), reqcb, &send_err);
                 if (!ret)
@@ -169,7 +170,7 @@ namespace lcz_rpc
 
         private:
             // 异步模式回调：校验 rcode 后设置 promise
-            void callBack(std::shared_ptr<std::promise<Json::Value>> result,
+            static void callBack(CircuitBreaker::ptr _breaker, std::shared_ptr<std::promise<Json::Value>> result,
                 const std::string& method_name,const std::string& host, const BaseMessage::ptr &msg)
             {
 
@@ -196,7 +197,7 @@ namespace lcz_rpc
                         _breaker->onSuccess(method_name, host);
             }
             // 回调模式：校验 rcode 后执行用户 cb
-            void callBackself(const ResponseCallback &cb, const std::string& method_name,
+            static void callBackself(CircuitBreaker::ptr _breaker, const ResponseCallback &cb, const std::string& method_name,
                 const std::string& host, const BaseMessage::ptr &msg)
             {
                 RpcResponse::ptr rpc_respmsg = std::dynamic_pointer_cast<RpcResponse>(msg);
@@ -335,7 +336,7 @@ namespace lcz_rpc
 
                 auto prom = std::make_shared<std::promise<Resp>>();
                 *out_future = prom->get_future();
-                Requestor::ReqCallback cb = [this, prom, method_name, host](const BaseMessage::ptr &msg)
+                Requestor::ReqCallback cb = [_breaker = _breaker, prom, method_name, host](const BaseMessage::ptr &msg)
                 {
                     auto pr = std::dynamic_pointer_cast<ProtoRpcResponse>(msg);
                     if (!pr)
@@ -362,7 +363,7 @@ namespace lcz_rpc
                     prom->set_value(std::move(r));
                 };
                 RpcError send_err = RpcError::TIMEOUT;
-                if (!_requestor->send(conn, std::dynamic_pointer_cast<BaseMessage>(req_msg), cb, &send_err))
+                if (!_requestor->send(conn, std::dynamic_pointer_cast<BaseMessage>(req_msg), cb, &send_err, timeout))
                 {
                     LCZ_ERROR("call_proto async send failed: err=%d", static_cast<int>(send_err));
                     if (_breaker && isHostSendFailure(send_err)) _breaker->onFailure(method_name, host);
@@ -400,7 +401,7 @@ namespace lcz_rpc
                 }
                 req_msg->setBody(body);
 
-                Requestor::ReqCallback cb = [this, on_success, on_error, method_name, host](const BaseMessage::ptr &msg)
+                Requestor::ReqCallback cb = [_breaker = _breaker, on_success, on_error, method_name, host](const BaseMessage::ptr &msg)
                 {
                     auto pr = std::dynamic_pointer_cast<ProtoRpcResponse>(msg);
                     if (!pr)
