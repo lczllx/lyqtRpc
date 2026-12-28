@@ -274,6 +274,11 @@ namespace lcz_rpc
                 if (_rpc_client) _rpc_client->setSerializer(s);
                 for (auto &[host, client] : _rpc_clients) client->setSerializer(s);
             }
+            // 在发起调用前配置，避免非幂等方法在超时后重复执行。
+            void disableRetriesFor(const std::string &method)
+            {
+                _no_retry.insert(method);
+            }
             // 设置负载均衡策略
             void setloadbalanceStrategy(LoadBalanceStrategy strategy)
             {
@@ -324,7 +329,7 @@ namespace lcz_rpc
                         ok = _caller->call(conn, method_name, params, result, &err, timeout);
                     }
                     if (ok) return true;
-                    if (!isRetryable(err) || attempt >= _retry_config.max_retries) return false;
+                    if (_no_retry.contains(method_name) || !isRetryable(err) || attempt >= _retry_config.max_retries) return false;
                     LCZ_WARN("RPC 调用失败 method=%s err=%d，第 %d 次重试", method_name.c_str(), static_cast<int>(err), attempt + 1);
                     auto delay = backoffDelayMs(_retry_config, attempt);
                     if (delay >= deadline - std::chrono::steady_clock::now()) return false;
@@ -383,7 +388,7 @@ namespace lcz_rpc
                         // 未就绪：超时，需要换 host 重试
                         if (sent) { _requestor->cancel(rid); err = RpcError::TIMEOUT; }
                     }
-                    if (!isRetryable(err) || attempt >= _retry_config.max_retries) return false;
+                    if (_no_retry.contains(method_name) || !isRetryable(err) || attempt >= _retry_config.max_retries) return false;
                     LCZ_WARN("RPC 异步调用失败 method=%s err=%d，第 %d 次重试", method_name.c_str(), static_cast<int>(err), attempt + 1);
                     auto delay = backoffDelayMs(_retry_config, attempt);
                     if (delay >= deadline - std::chrono::steady_clock::now()) return false;
@@ -470,7 +475,7 @@ namespace lcz_rpc
                         lcz_rpc::metrics::MetricHooks::onClientRecv(method_name, lat, error_code);
                     }
                     if (ok) return true;
-                    if (!isRetryable(err) || attempt >= _retry_config.max_retries) return false;
+                    if (_no_retry.contains(method_name) || !isRetryable(err) || attempt >= _retry_config.max_retries) return false;
                     LCZ_WARN("RPC call_proto 调用失败 method=%s err=%d，第 %d 次重试", method_name.c_str(), static_cast<int>(err), attempt + 1);
                     auto delay = std::max(retry_after, backoffDelayMs(_retry_config, attempt));
                     if (delay >= deadline - std::chrono::steady_clock::now()) return false;
@@ -619,6 +624,7 @@ namespace lcz_rpc
             Dispacher::ptr _dispacher;
             HostInfo _direct_host;                // 直连模式的目标地址（连接不可用时也要能喂熔断器）
             LoadBalanceStrategy _loadbalance_strategy;//负载均衡策略
+            std::unordered_set<std::string> _no_retry;
             RetryConfig _retry_config;//指数退避重试配置
         };
         // 主题客户端类：复用 Requestor 发送 TopicRequest，接收推送并分发到订阅回调
