@@ -11,6 +11,7 @@
 #include "general/publicconfig.hpp"
 #include "general/log_system/lcz_log.h"
 #include "general/dispacher.hpp"
+#include "general/metrics.hpp"
 #include<future>
 #include <vector>
 #include<functional>
@@ -40,8 +41,23 @@ namespace lcz_rpc
                 std::weak_ptr<BaseConnection> connection;
             };
         private:
+            const size_t _max_pending = 4096;
+            static metrics::Gauge &pendingGauge()
+            {
+                static auto &g = METRICS_GAUGE("rpc_pending_requests", "Outstanding request IDs", {});
+                return g;
+            }
+            static void recordTimeout()
+            {
+                static auto &c = METRICS_COUNTER("rpc_request_timeouts_total", "Expired requests", {});
+                c.inc();
+            }
             struct Pending
             {
+                ~Pending()
+                {
+                    for (size_t i = 0; i < requests.size(); ++i) pendingGauge().dec();
+                }
                 std::mutex mutex;
                 std::unordered_map<std::string, ReqDescribe::ptr> requests;
             };
@@ -49,13 +65,18 @@ namespace lcz_rpc
 
         public:
             Requestor() = default;
+            explicit Requestor(size_t max_pending) : _max_pending(max_pending) {}
             Requestor(const Requestor &) = delete;
             Requestor &operator=(const Requestor &) = delete;
             // 处理服务端响应：根据消息 id 匹配请求，触发对应的 promise 或回调
             void onResponse(const BaseConnection::ptr& conn,BaseMessage::ptr& msg)
             {
                 auto desc = take(_pending, msg->rid());
-                if (!desc) return;
+                if (!desc) {
+                    static auto &late = METRICS_COUNTER("rpc_unmatched_responses_total", "Unknown or late responses", {});
+                    late.inc();
+                    return;
+                }
                 cancelTimer(desc);
                 if (desc->reqtype == ReqType::ASYNC)
                     desc->response.set_value(msg);
@@ -93,6 +114,7 @@ namespace lcz_rpc
             {
                 auto desc = take(pending, id, expected);
                 if (!desc) return;
+                recordTimeout();
                 completeError(desc, id, RespCode::TIMEOUT);
             }
 
@@ -134,11 +156,9 @@ namespace lcz_rpc
                      RpcError *err = nullptr)
             {
                 if (!conn) { if (err) *err = RpcError::CONN_CLOSED; return false; }
-                ReqDescribe::ptr req_desc=newDesc(req,ReqType::ASYNC);
+                ReqDescribe::ptr req_desc=newDesc(req,ReqType::ASYNC,err);
                 if(req_desc.get()==nullptr)
                 {
-                    LCZ_ERROR("构造请求描述对象失败！");
-                    if (err) *err = RpcError::SERVICE_ERROR;
                     return false;
                 }
 
@@ -171,7 +191,10 @@ namespace lcz_rpc
                 if(async_resp.wait_for(timeout) == std::future_status::timeout)
                 {
                     LCZ_ERROR("Requestor sync recv timeout id=%s", req->rid().c_str());
-                    cancel(req->rid());
+                    if (auto desc = take(_pending, req->rid())) {
+                        recordTimeout();
+                        cancelTimer(desc);
+                    }
                     if (err) *err = RpcError::TIMEOUT;
                     return false;
                 }
@@ -186,11 +209,9 @@ namespace lcz_rpc
                       RpcError *err = nullptr, std::chrono::milliseconds timeout = std::chrono::seconds(5))
             {
                 if (!conn) { if (err) *err = RpcError::CONN_CLOSED; return false; }
-                ReqDescribe::ptr req_desc=newDesc(req,ReqType::CALLBACK,cb);
+                ReqDescribe::ptr req_desc=newDesc(req,ReqType::CALLBACK,err,cb);
                 if(req_desc.get()==nullptr)
                 {
-                    LCZ_ERROR("构造请求描述对象失败！");
-                    if (err) *err = RpcError::SERVICE_ERROR;
                     return false;
                 }
                 armTimer(conn, req_desc, timeout);
@@ -206,14 +227,22 @@ namespace lcz_rpc
             }
             private:
             // 创建并注册新的请求描述到映射表，供后续查找和响应匹配
-            ReqDescribe::ptr newDesc(const BaseMessage::ptr& req,ReqType req_type,const ReqCallback& cb=ReqCallback())
+            ReqDescribe::ptr newDesc(const BaseMessage::ptr& req,ReqType req_type,RpcError *err,const ReqCallback& cb=ReqCallback())
             {
                 std::unique_lock<std::mutex> lock(_pending->mutex);
+                if (_pending->requests.size() >= _max_pending) {
+                    static auto &full = METRICS_COUNTER("rpc_pending_rejected_total", "Local capacity rejections", {});
+                    full.inc();
+                    if (err) *err = RpcError::BACKOFF;
+                    return nullptr;
+                }
+                if (err) *err = RpcError::SERVICE_ERROR;
                 ReqDescribe::ptr req_desc=std::make_shared<ReqDescribe>();
                 req_desc->reqtype=req_type;
                 req_desc->request=req;
                 if(req_type==ReqType::CALLBACK&&cb)req_desc->callback=cb;
                 if (!_pending->requests.emplace(req->rid(), req_desc).second) return nullptr;
+                pendingGauge().inc();
                 LCZ_DEBUG("newDesc add id=%s", req->rid().c_str());
                 return req_desc;
             }
@@ -224,6 +253,7 @@ namespace lcz_rpc
                 std::lock_guard<std::mutex> lock(pending->mutex);
                 auto it = pending->requests.find(id);
                 if (it == pending->requests.end() || (expected && expected != it->second)) return {};
+                pendingGauge().dec();
                 auto node = pending->requests.extract(it);
                 return node.empty() ? nullptr : std::move(node.mapped());
             }

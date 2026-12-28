@@ -223,3 +223,29 @@ TEST(RequestorTest, DisconnectRacesResponseAndTimeout)
     EXPECT_EQ(calls.load(), 1);
     EXPECT_EQ(req.pendingCount(), 0u);
 }
+
+TEST(RequestorTest, RejectOverCapacityAndReuseSlot)
+{
+    auto conn = std::make_shared<FakeConnection>();
+    Requestor req(1);
+    Requestor::AsyncResponse first, second;
+    auto err = lcz_rpc::RpcError::OK;
+    ASSERT_TRUE(req.send(conn, makeRpcRequest("a"), first));
+    EXPECT_FALSE(req.send(conn, makeRpcRequest("b"), second, std::chrono::seconds(1), &err));
+    EXPECT_EQ(err, lcz_rpc::RpcError::BACKOFF);
+    req.cancel("a");
+    EXPECT_TRUE(req.send(conn, makeRpcRequest("b"), second));
+}
+
+TEST(RequestorTest, PendingGaugeTracksCancellation)
+{
+    auto &g = METRICS_GAUGE("rpc_pending_requests", "Outstanding request IDs", {});
+    auto before = g.value();
+    auto conn = std::make_shared<FakeConnection>();
+    Requestor req;
+    Requestor::AsyncResponse result;
+    ASSERT_TRUE(req.send(conn, makeRpcRequest("count"), result));
+    EXPECT_EQ(g.value(), before + 1);
+    req.cancel("count");
+    EXPECT_EQ(g.value(), before);
+}
