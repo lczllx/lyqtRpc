@@ -126,7 +126,8 @@ namespace lcz_rpc
         public:
             using ptr = std::shared_ptr<RpcServer>;
             // 两套地址信息：1.rpc服务提供的访问地址信息2.注册中心服务端地址信息
-            RpcServer(const HostInfo &access_addr, bool enablediscover = false, const HostInfo &registry_server_addr = HostInfo("", 0))
+            RpcServer(const HostInfo &access_addr, bool enablediscover = false, const HostInfo &registry_server_addr = HostInfo("", 0),
+                      int worker_threads = 4)
                 : _access_addr(access_addr), _enablediscover(enablediscover), _dispacher(std::make_shared<Dispacher>(true)), _rpc_router(std::make_shared<RpcRouter>()), _proto_rpc_router(std::make_shared<ProtoRpcRouter>())
             {
                 if (_enablediscover) // 如果启用服务发现，创建注册中心客户端
@@ -141,7 +142,7 @@ namespace lcz_rpc
                 auto proto_rpc_cb = std::bind(&lcz_rpc::server::ProtoRpcRouter::onProtoRequest, _proto_rpc_router.get(), std::placeholders::_1, std::placeholders::_2);
                 _dispacher->registerhandler<lcz_rpc::ProtoRpcRequest>(lcz_rpc::MsgType::REQ_RPC_PROTO, proto_rpc_cb);
                 //// 创建网络服务器实例
-                _server = lcz_rpc::ServerFactory::create(access_addr.second, 4);
+                _server = lcz_rpc::ServerFactory::create(access_addr.second, worker_threads);
                 // 设置消息处理回调
                 auto msg_cb = std::bind(&lcz_rpc::Dispacher::onMessage, _dispacher.get(), std::placeholders::_1, std::placeholders::_2);
                 _server->setMessageCallback(msg_cb);
