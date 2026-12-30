@@ -30,6 +30,10 @@
 #include <cstring>
 #include <strings.h> // strcasecmp
 #include <functional>
+#include "LoopThread.hpp"
+#include <atomic>
+#include <array>
+#include <mutex>
 
 namespace lcz_gateway
 {
@@ -78,7 +82,24 @@ namespace lcz_gateway
 
         void setCallback(const Callback &cb) { _cb = cb; }
         void setThreadNum(int n) { _server.SetThreadCnt(n); }
-        void start() { _server.Start(); } // 阻塞进入主事件循环
+        // 仅网关的同步 RPC 路由需要隔离，普通 HTTP 回调仍直接执行。
+        void setBlockingRoute(std::function<bool(const HttpReq &)> match) { _blocking = std::move(match); }
+        void start()
+        {
+            if (_blocking) {
+                for (auto &slot : _slots) {
+                    slot.worker = std::make_unique<LoopThread>();
+                    slot.loop = slot.worker->startLoop();
+                }
+            }
+            _server.Start();
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _stopping = true;
+            }
+            for (auto &slot : _slots)
+                slot.worker.reset();
+        }
         void stop() { _server.Stop(); }   // 线程安全，唤醒 Start() 返回
 
     private:
@@ -101,6 +122,11 @@ namespace lcz_gateway
         // 单个请求最大 body 上限 10 MB，防止恶意大包撑爆内存。
         void onMessage(const PtrConnection &conn, Buffer *buf)
         {
+            // 短连接只处理一个请求，等待后端期间不再派发。
+            if (conn->GetContext()->has_value()) {
+                buf->MoveReadoffset(buf->ReadableBytes());
+                return;
+            }
             // ---- 请求行：METHOD SP PATH SP HTTP/1.x CRLF ----
             constexpr size_t max_header = 64 * 1024;
             std::string_view input(buf->GetReadPtr(), buf->ReadableBytes());
@@ -167,6 +193,36 @@ namespace lcz_gateway
             req.body.assign(input.data() + header_size, content_length);
             buf->MoveReadoffset(header_size + content_length);
 
+            conn->SetContext(true);
+            if (_blocking && _blocking(req))
+            {
+                // 每个槽最多一个在途任务，不积压请求体。
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    if (_stopping) return;
+                    for (auto &slot : _slots)
+                    {
+                        if (slot.busy.exchange(true))
+                            continue;
+                        slot.loop->TasksInLoop([this, &slot, conn, req = std::move(req)] {
+                            HttpResp resp;
+                            resp.setContentType("application/json");
+                            try { _cb(req, &resp); }
+                            catch (...) { resp.status = 500; resp.setBody("{}"); }
+                            conn->GetLoop()->TasksInLoop([conn, resp = std::move(resp)] {
+                                if (conn->Connected()) sendResponse(conn, resp);
+                            });
+                            slot.busy = false;
+                        });
+                        return;
+                    }
+                }
+                HttpResp busy;
+                busy.status = 503;
+                busy.setContentType("application/json");
+                busy.setBody(R"({"error":"backend busy"})");
+                return sendResponse(conn, busy);
+            }
             // ---- 调用户回调，填充响应 ----
             HttpResp resp;
             resp.setContentType("application/json");
@@ -182,7 +238,7 @@ namespace lcz_gateway
         // —— API 网关场景下，后端 RPC 调用已经占了连接（RpcClient 连接池），
         //    网关 HTTP 层再做 keep-alive 收益极小（同一客户端短时间内的后续请求
         //    仍需重新走鉴权/限流/路由，无法复用会话状态），徒增 TIME_WAIT 管理复杂度。
-        void sendResponse(const PtrConnection &conn, const HttpResp &resp)
+        static void sendResponse(const PtrConnection &conn, const HttpResp &resp)
         {
             Buffer buf;
 
@@ -226,8 +282,18 @@ namespace lcz_gateway
             }
         }
 
-        TcpServer _server;
         Callback _cb;
+        std::function<bool(const HttpReq &)> _blocking;
+        std::mutex _mutex;
+        bool _stopping = false;
+        struct Slot
+        {
+            std::atomic<bool> busy{false};
+            EventLoop *loop = nullptr;
+            std::unique_ptr<LoopThread> worker;
+        };
+        std::array<Slot, 4> _slots;
+        TcpServer _server;
     };
 
 } // namespace lcz_gateway
