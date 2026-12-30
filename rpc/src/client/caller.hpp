@@ -450,6 +450,7 @@ namespace lcz_rpc
                 switch (code)
                 {
                     case RespCode::TIMEOUT: return RpcError::TIMEOUT;
+                    case RespCode::CONNECTION_CLOSED: return RpcError::CONN_CLOSED;
                     case RespCode::BACKOFF: return RpcError::BACKOFF;
                     default:                return RpcError::SERVICE_ERROR;
                 }

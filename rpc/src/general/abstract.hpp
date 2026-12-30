@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include <chrono>
 #include <functional>
 #include <string_view>
 #include "fields.hpp"
@@ -73,6 +74,9 @@ namespace lcz_rpc {
         // 区分「连接/网络故障」与「本地发送队列满」——后者是过载不是对端故障，
         // 不应计入熔断器。默认按连接故障处理（TCP 发送失败即连接异常）。
         virtual RpcError lastSendError() const { return RpcError::CONN_CLOSED; }
+        // 定时器由传输层管理，返回取消函数；无事件循环的连接可不实现。
+        using CancelTimer = std::function<void()>;
+        virtual CancelTimer scheduleTimeout(std::chrono::milliseconds, std::function<void()>) { return {}; }
         // 关闭连接
         virtual void shutdown() = 0;
         // 检查连接状态

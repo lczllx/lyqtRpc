@@ -218,6 +218,14 @@ namespace lcz_rpc
             return _connection->peerAddress().toIpPort();  // InetAddress::toIpPort() → "10.0.0.1:8889"
           }
           // 获取底层连接的 EventLoop，供 Requestor 等设置超时定时器
+          CancelTimer scheduleTimeout(std::chrono::milliseconds timeout, std::function<void()> cb) override
+          {
+              auto loop = getLoop();
+              if (!loop) return {};
+              auto id = loop->runAfter(timeout.count() / 1000.0, std::move(cb));
+              return [loop, id] { loop->cancel(id); };
+          }
+
           EventLoop* getLoop() const
           {
             return _connection->GetLoop();
@@ -415,6 +423,7 @@ namespace lcz_rpc
                 }
                 if (auto *mc = dynamic_cast<MuduoConnection *>(muduo_conn.get()))
                     mc->markClosed();
+                if (_cb_close) _cb_close(muduo_conn);
                 // TasksInLoop 是排队而不是同步执行：当前回调返回后，
                 // Connection::ReleaseInLoop 里的 TcpClient::removeConnection 先跑完，
                 // 再置位关闭信号，shutdown() 返回时 dlmuduo 已不再访问 TcpClient
