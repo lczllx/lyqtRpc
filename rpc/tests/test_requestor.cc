@@ -1,6 +1,9 @@
 // Requestor 单元测试：send 注册 / onResponse 匹配 / onTimeout 超时 / 回调派发
 #include <gtest/gtest.h>
 #include <memory>
+#include <atomic>
+#include <barrier>
+#include <thread>
 #include <chrono>
 #include <jsoncpp/json/json.h>
 #include "src/client/requestor.hpp"
@@ -154,4 +157,95 @@ TEST(RequestorTest, CallbackExpiresOnceAndReleasesState)
     }
     EXPECT_EQ(calls, 10000);
     EXPECT_EQ(req.pendingCount(), 0u);
+}
+
+TEST(RequestorTest, TransportTimerExpiresCallback)
+{
+    struct TimedConnection : FakeConnection
+    {
+        std::function<void()> fire;
+        CancelTimer scheduleTimeout(std::chrono::milliseconds, std::function<void()> cb) override
+        {
+            fire = std::move(cb);
+            return {};
+        }
+    };
+    auto conn = std::make_shared<TimedConnection>();
+    Requestor req;
+    int calls = 0;
+    ASSERT_TRUE(req.send(conn, makeRpcRequest("timer"), [&](const BaseMessage::ptr &) { ++calls; }));
+    ASSERT_TRUE(conn->fire);
+    conn->fire();
+    conn->fire();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(req.pendingCount(), 0u);
+}
+
+TEST(RequestorTest, DisconnectOnlyCompletesMatchingConnection)
+{
+    auto first = std::make_shared<FakeConnection>();
+    auto other = std::make_shared<FakeConnection>();
+    Requestor req;
+    Requestor::AsyncResponse a, b;
+    ASSERT_TRUE(req.send(first, makeRpcRequest("a"), a));
+    ASSERT_TRUE(req.send(other, makeRpcRequest("b"), b));
+    req.onDisconnect(first);
+    ASSERT_EQ(a.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    auto msg = std::dynamic_pointer_cast<RpcResponse>(a.get());
+    ASSERT_TRUE(msg);
+    EXPECT_EQ(msg->rcode(), RespCode::CONNECTION_CLOSED);
+    EXPECT_EQ(req.pendingCount(), 1u);
+    EXPECT_EQ(b.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    req.cancel("b");
+}
+
+TEST(RequestorTest, DisconnectRacesResponseAndTimeout)
+{
+    auto conn = std::make_shared<FakeConnection>();
+    Requestor req;
+    std::atomic<int> calls{0};
+    auto response = MessageFactory::create<RpcResponse>();
+    response->setId("race");
+    BaseMessage::ptr msg = response;
+    ASSERT_TRUE(req.send(conn, makeRpcRequest("race"), [&](const BaseMessage::ptr &) {
+        EXPECT_EQ(req.pendingCount(), 0u); // 回调内可以再次获取请求表锁
+        ++calls;
+    }));
+    std::barrier gate(3);
+    std::jthread close([&] { gate.arrive_and_wait(); req.onDisconnect(conn); });
+    std::jthread timer([&] { gate.arrive_and_wait(); req.onTimeout("race"); });
+    gate.arrive_and_wait();
+    req.onResponse(conn, msg);
+    close.join();
+    timer.join();
+    req.onResponse(conn, msg);
+    req.onDisconnect(conn);
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_EQ(req.pendingCount(), 0u);
+}
+
+TEST(RequestorTest, RejectOverCapacityAndReuseSlot)
+{
+    auto conn = std::make_shared<FakeConnection>();
+    Requestor req(1);
+    Requestor::AsyncResponse first, second;
+    auto err = lcz_rpc::RpcError::OK;
+    ASSERT_TRUE(req.send(conn, makeRpcRequest("a"), first));
+    EXPECT_FALSE(req.send(conn, makeRpcRequest("b"), second, std::chrono::seconds(1), &err));
+    EXPECT_EQ(err, lcz_rpc::RpcError::BACKOFF);
+    req.cancel("a");
+    EXPECT_TRUE(req.send(conn, makeRpcRequest("b"), second));
+}
+
+TEST(RequestorTest, PendingGaugeTracksCancellation)
+{
+    auto &g = METRICS_GAUGE("rpc_pending_requests", "Outstanding request IDs", {});
+    auto before = g.value();
+    auto conn = std::make_shared<FakeConnection>();
+    Requestor req;
+    Requestor::AsyncResponse result;
+    ASSERT_TRUE(req.send(conn, makeRpcRequest("count"), result));
+    EXPECT_EQ(g.value(), before + 1);
+    req.cancel("count");
+    EXPECT_EQ(g.value(), before);
 }

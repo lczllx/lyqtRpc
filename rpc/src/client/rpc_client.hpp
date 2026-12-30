@@ -261,6 +261,9 @@ namespace lcz_rpc
                     auto msg_cb = std::bind(&Dispacher::onMessage, _dispacher.get(), std::placeholders::_1, std::placeholders::_2);
                     _rpc_client = lcz_rpc::ClientFactory::create(ip, port);
                     _rpc_client->setMessageCallback(msg_cb);
+                    _rpc_client->setCloseCallback([req = _requestor](const BaseConnection::ptr &conn) {
+                        req->onDisconnect(conn);
+                    });
                     _rpc_client->connect();
                 }
 
@@ -292,6 +295,10 @@ namespace lcz_rpc
                 std::unordered_set<HostInfo, HostInfoHash> tried;
                 for (int attempt = 0; ; ++attempt)
                 {
+                    if (attempt > 0) {
+                        static auto &retries = METRICS_COUNTER("rpc_client_retries_total", "RPC retry attempts", {});
+                        retries.inc();
+                    }
                     const HostDetail *detail = pickUntriedCandidate(candidates, tried);
                     if (detail == nullptr) return false;
                     HostInfo host = detail->host;
@@ -343,6 +350,10 @@ namespace lcz_rpc
                 std::unordered_set<HostInfo, HostInfoHash> tried;
                 for (int attempt = 0; ; ++attempt)
                 {
+                    if (attempt > 0) {
+                        static auto &retries = METRICS_COUNTER("rpc_client_retries_total", "RPC retry attempts", {});
+                        retries.inc();
+                    }
                     const HostDetail *detail = pickUntriedCandidate(candidates, tried);
                     if (detail == nullptr) return false;
                     HostInfo host = detail->host;
@@ -427,6 +438,10 @@ namespace lcz_rpc
                 std::unordered_set<HostInfo, HostInfoHash> tried;
                 for (int attempt = 0; ; ++attempt)
                 {
+                    if (attempt > 0) {
+                        static auto &retries = METRICS_COUNTER("rpc_client_retries_total", "RPC retry attempts", {});
+                        retries.inc();
+                    }
                     const HostDetail *detail = pickUntriedCandidate(candidates, tried);
                     if (detail == nullptr) return false;
                     HostInfo host = detail->host;
@@ -530,6 +545,9 @@ namespace lcz_rpc
                 auto msg_cb = std::bind(&Dispacher::onMessage, _dispacher.get(), std::placeholders::_1, std::placeholders::_2);
                 BaseClient::ptr client = lcz_rpc::ClientFactory::create(host.first, host.second);
                 client->setMessageCallback(msg_cb);
+                client->setCloseCallback([req = _requestor](const BaseConnection::ptr &conn) {
+                    req->onDisconnect(conn);
+                });
                 // client->setConnectionCallback(onConnection);
                 client->connect();
                 if (!client->connected()) return client;
