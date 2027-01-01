@@ -43,8 +43,9 @@ fi
 echo ""
 
 # 初始化子模块（在 rpc 目录下执行，git 会自动处理相对路径）
-if [ ! -d "muduo" ] || [ -z "$(ls -A muduo 2>/dev/null)" ]; then
-    echo "[INFO] 初始化 dlmuduo 子模块..."
+if [ ! -d "muduo" ] || [ -z "$(ls -A muduo 2>/dev/null)" ] \
+   || [ ! -d "log_system" ] || [ -z "$(ls -A log_system 2>/dev/null)" ]; then
+    echo "[INFO] 初始化子模块（dlmuduo / log_system）..."
     git submodule update --init --recursive
 fi
 

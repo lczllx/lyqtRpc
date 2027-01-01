@@ -9,6 +9,7 @@ echo "Coverage directory: $report"
 cmake -S rpc -B "$build" -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Debug \
     -DCMAKE_CXX_FLAGS="-Werror=return-type -Werror=mismatched-new-delete" \
     -DCMAKE_CXX_FLAGS_DEBUG="--coverage -O0 -g0 -fprofile-update=atomic" \
+    -DCMAKE_DISABLE_FIND_PACKAGE_fmt=TRUE \
     -DLCZ_RPC_BUILD_TESTS=ON -DLCZ_RPC_BUILD_EXAMPLES=OFF -DLCZ_RPC_BUILD_GATEWAY=OFF
 cmake --build "$build" --target lcz_rpc_unit_tests -j"${JOBS:-2}"
 (cd "$build" && ./bin/lcz_rpc_unit_tests)

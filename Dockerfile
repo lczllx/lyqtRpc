@@ -1,7 +1,7 @@
 # =============================================================================
 # LCZ RPC — 多阶段镜像
 # =============================================================================
-# 构建（无需手动初始化子模块，dlmuduo 缺失时自动从 GitHub 拉取）：
+# 构建（无需手动初始化子模块，dlmuduo / log_system 缺失时自动从 GitHub 拉取）：
 #   docker compose up -d
 #   docker compose logs -f          # 查看日志
 #   docker compose down -v          # 停止并清理数据卷
@@ -42,9 +42,18 @@ COPY gateway/ /src/gateway/
 RUN if [ ! -f /src/rpc/muduo/CMakeLists.txt ]; then \
         echo ">>> dlmuduo 子模块未初始化，自动拉取..."; \
         mkdir -p /src/rpc/muduo && \
-        wget -qO- https://github.com/lczllx/dlmuduo/archive/46ab31888368052f4b726d39d691233fbd5ccb9b.tar.gz | \
+        wget -qO- https://github.com/lczllx/dlmuduo/archive/1ee4a1d58a50a0f930dff718a51a02cc0ead22e6.tar.gz | \
         tar -xz --strip-components=1 -C /src/rpc/muduo && \
         echo ">>> dlmuduo 拉取完成"; \
+    fi
+
+# log_system 子模块同样固定到 gitlink 记录的 commit。
+RUN if [ ! -f /src/rpc/log_system/CMakeLists.txt ]; then \
+        echo ">>> log_system 子模块未初始化，自动拉取..."; \
+        mkdir -p /src/rpc/log_system && \
+        wget -qO- https://github.com/lczllx/ly_bifurc-/archive/3a05cdf845581e48e69f29c70e50996b4d6f9484.tar.gz | \
+        tar -xz --strip-components=1 -C /src/rpc/log_system && \
+        echo ">>> log_system 拉取完成"; \
     fi
 
 WORKDIR /src/rpc

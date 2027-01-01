@@ -144,24 +144,26 @@ try_install_optional \
   "flatbuffers-compiler libflatbuffers-dev" \
   "flatbuffers-compiler flatbuffers-devel"
 
-# 3. 初始化并更新git子模块（dlmuduo）
-print_info "初始化 git 子模块（dlmuduo）..."
+# 3. 初始化并更新git子模块（dlmuduo / log_system）
+print_info "初始化 git 子模块（dlmuduo / log_system）..."
 
 # 在 rpc 目录下执行 git submodule（git 会自动处理相对路径）
-if [ ! -d "muduo" ] || [ -z "$(ls -A muduo 2>/dev/null)" ]; then
-    print_info "dlmuduo 目录为空，初始化子模块..."
+if [ ! -d "muduo" ] || [ -z "$(ls -A muduo 2>/dev/null)" ] \
+   || [ ! -d "log_system" ] || [ -z "$(ls -A log_system 2>/dev/null)" ]; then
+    print_info "子模块目录为空，初始化子模块..."
     git submodule update --init --recursive
 else
-    print_info "dlmuduo 目录已存在，同步父项目记录的提交（不拉远程）..."
+    print_info "子模块目录已存在，同步父项目记录的提交（不拉远程）..."
     git submodule update --recursive
 fi
 
-if [ ! -d "muduo" ] || [ -z "$(ls -A muduo 2>/dev/null)" ]; then
-    print_error "dlmuduo 子模块初始化失败"
+if [ ! -d "muduo" ] || [ -z "$(ls -A muduo 2>/dev/null)" ] \
+   || [ ! -d "log_system" ] || [ -z "$(ls -A log_system 2>/dev/null)" ]; then
+    print_error "子模块初始化失败"
     exit 1
 fi
 
-print_info "dlmuduo 子模块已就绪 ✓"
+print_info "dlmuduo / log_system 子模块已就绪 ✓"
 
 # 4. 创建构建目录
 BUILD_DIR="build"

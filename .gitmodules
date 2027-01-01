@@ -1,3 +1,6 @@
 [submodule "rpc/muduo"]
 	path = rpc/muduo
 	url = https://github.com/lczllx/dlmuduo.git
+[submodule "rpc/log_system"]
+	path = rpc/log_system
+	url = https://github.com/lczllx/ly_bifurc-.git

@@ -142,11 +142,27 @@ target_include_directories(lcz_rpc_proto PUBLIC
   $<INSTALL_INTERFACE:include/lyqtRpc>
 )
 
+# log_system 需要 {fmt} 12（fmt/std.h 与 basic_format_string::get）。宿主若只有旧版
+# 系统 fmt（如 Ubuntu 22.04 的 8.1.1），禁用查找，让 log_system 回退到固定版本源码构建。
+if(NOT TARGET fmt::fmt-header-only)
+    find_package(fmt 12 CONFIG QUIET)
+    if(NOT TARGET fmt::fmt-header-only)
+        set(CMAKE_DISABLE_FIND_PACKAGE_fmt TRUE)
+    endif()
+endif()
+
+# log_system（独立日志库）作为外部依赖在 muduo/ 之前引入：先创建 lcz::log_system，
+# dlmuduo 的子目录构建会复用已存在的目标，不再重复引入它自己的 log_system 子模块。
+if(NOT TARGET lcz::log_system)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/log_system/CMakeLists.txt")
+        message(FATAL_ERROR
+            "log_system 子模块未初始化：请运行 git submodule update --init --recursive")
+    endif()
+    add_subdirectory(log_system)
+endif()
+
 # dlmuduo（自有网络库）已作为子目录 vendored 在 muduo/，直接随本工程编译，无需拉取外部子模块。
 # 它的 CMakeLists 通过 LCZMUDUO_TOP_LEVEL 识别子目录模式，只构建 lczmuduo 静态库。
-# 注意：dlmuduo 自带一份 lcz 日志库（rpc/muduo/include/log_system），已改名为 dlmuduo 私有
-# 命名空间（namespace dlmuduo + DLMUDUO_* 宏），避免和宿主 rpc/src/general/log_system 的
-# lcz 命名空间在同 TU 重定义冲突，同时保持 dlmuduo 作为独立项目可单独构建/提交远端。
 
 # FlatBuffers（SHM 零拷贝序列化适配层）
 # 优先使用项目本地安装，其次系统安装

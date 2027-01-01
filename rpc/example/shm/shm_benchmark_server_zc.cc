@@ -3,7 +3,7 @@
 // ==================================================================
 #include "src/server/shm_server_zc.hpp"
 #include "src/general/message.hpp"
-#include "src/general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include <iostream>
 #include <signal.h>
 #include <atomic>

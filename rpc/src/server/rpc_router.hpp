@@ -4,7 +4,7 @@
 #include "general/dispacher.hpp"
 #include "general/concepts.hpp"
 #include "general/publicconfig.hpp"
-#include "general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include "general/rate_limiter.hpp"
 #include <google/protobuf/message_lite.h>
 #include <chrono>

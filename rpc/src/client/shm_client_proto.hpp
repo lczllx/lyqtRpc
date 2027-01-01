@@ -11,7 +11,7 @@
 #include "general/shm_channel.hpp"
 #include "general/shm_connection.hpp"
 #include "general/message.hpp"
-#include "general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/un.h>

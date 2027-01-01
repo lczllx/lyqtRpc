@@ -7,7 +7,7 @@
 #include "rpc_topic.hpp"
 #include "general/net.hpp"
 #include "general/publicconfig.hpp"
-#include "general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include "memory_registry_store.hpp"
 #include "etcd_registry_store.hpp"
 #include "leader_election.hpp"

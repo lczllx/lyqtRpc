@@ -2,7 +2,7 @@
 #include "requestor.hpp"
 #include "general/concepts.hpp"
 #include "general/message.hpp"
-#include "general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include "circuit_breaker.hpp"
 #include <future>
 #include <functional>

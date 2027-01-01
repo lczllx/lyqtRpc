@@ -7,7 +7,7 @@
 #include <iostream>
 #include <algorithm>
 #include "general/publicconfig.hpp"
-#include "general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 namespace lcz_rpc
 {
     namespace server

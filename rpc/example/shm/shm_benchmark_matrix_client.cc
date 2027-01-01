@@ -28,7 +28,7 @@
 #include "src/client/shm_client_proto.hpp"
 #include "src/client/shm_client_zc.hpp"
 #include "src/general/detail.hpp"
-#include "src/general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 
 #include <sys/resource.h>
 #include <algorithm>

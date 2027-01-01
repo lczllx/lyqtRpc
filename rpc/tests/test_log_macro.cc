@@ -15,7 +15,7 @@
 
 #include <gtest/gtest.h>
 
-#include "src/general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 
 namespace {
 

@@ -5,7 +5,7 @@
 #include "src/client/shm_client.hpp"
 #include "src/general/message.hpp"
 #include "src/general/detail.hpp"
-#include "src/general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include <chrono>
 #include <thread>
 #include <vector>

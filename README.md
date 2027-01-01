@@ -137,10 +137,11 @@ lyqtRpc/
 │   ├── src/
 │   │   ├── client/           # RpcClient, ClientDiscover, CircuitBreaker, ShmClient
 │   │   ├── server/           # RpcServer, Registry, LeaderElection, ShmServer
-│   │   └── general/          # ShmChannel, LVProtocol, MessageFactory, Serializer, Logger
-│   ├── tests/                # 309 GTest cases
+│   │   └── general/          # ShmChannel, LVProtocol, MessageFactory, Serializer
+│   ├── tests/                # 314 GTest cases
 │   ├── example/              # Examples + benchmarks
 │   ├── proto/                # Protobuf definitions
+│   ├── log_system/           # standalone logger (Git submodule, shared with dlmuduo)
 │   └── muduo/                # dlmuduo network lib (Git submodule)
 ├── gateway/
 │   ├── src/                  # HttpServer, HttpRouter, GatewayHandler, DiagnoseHandler
@@ -175,6 +176,8 @@ cd lyqtRpc/rpc
 cmake --preset system -B build -DLCZ_RPC_BUILD_EXAMPLES=ON
 cmake --build build -j$(nproc)
 ```
+
+> The `log_system` library needs {fmt} 12; if only an older system fmt is installed (for example Ubuntu 22.04 ships 8.1.1), CMake downloads and builds fmt 12.2.0 automatically.
 
 **Unit tests**: add `-DLCZ_RPC_BUILD_TESTS=ON` (needs `libgtest-dev`), then run `./build/bin/lcz_rpc_unit_tests`.
 
@@ -213,6 +216,6 @@ First build downloads and compiles all deps (protobuf / curl / jsoncpp / flatbuf
 
 ## License
 
-lyqtRpc is licensed under the [MIT License](LICENSE). [dlmuduo](rpc/muduo) and other third-party components retain their own licenses.
+lyqtRpc is licensed under the [MIT License](LICENSE). [dlmuduo](rpc/muduo), [log_system](rpc/log_system) and other third-party components retain their own licenses.
 
 [Changelog](CHANGELOG.md)

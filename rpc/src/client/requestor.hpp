@@ -9,7 +9,7 @@
 #include "general/net.hpp"
 #include "general/message.hpp"
 #include "general/publicconfig.hpp"
-#include "general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include "general/dispacher.hpp"
 #include<future>
 #include<functional>

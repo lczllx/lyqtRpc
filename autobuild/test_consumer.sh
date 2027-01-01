@@ -10,17 +10,21 @@ cleanup() {
 }
 trap cleanup EXIT
 cp -R "$root/examples/consumer" "$tmp/app"
-cmake -S "$root/rpc" -B "$tmp/build" -DLCZ_RPC_BUILD_EXAMPLES=OFF -DLCZ_RPC_BUILD_GATEWAY=OFF
+prefix="$tmp/sdk"
+if [[ -n "${CMAKE_PREFIX_PATH:-}" ]]; then prefix="$prefix;$CMAKE_PREFIX_PATH"; fi
+cmake -S "$root/rpc" -B "$tmp/build" -DLCZ_RPC_BUILD_EXAMPLES=OFF -DLCZ_RPC_BUILD_GATEWAY=OFF \
+    -DCMAKE_PREFIX_PATH="$prefix"
 cmake --build "$tmp/build" -j2
 cmake --install "$tmp/build" --prefix "$tmp/stage"
 mv "$tmp/stage" "$tmp/sdk"
+test -s "$tmp/sdk/include/log_system/lcz_log.h"
 test -s "$tmp/sdk/include/lyqtRpc/rpc_envelope.pb.h"
 if [[ -f "$tmp/build/flatbuf_generated/rpc_message_generated.h" ]]; then
     test -s "$tmp/sdk/include/lyqtRpc/rpc_message_generated.h"
 fi
 
 for mode in installed source; do
-    args=(-DCMAKE_PREFIX_PATH="$tmp/sdk")
+    args=(-DCMAKE_PREFIX_PATH="$prefix")
     if [[ "$mode" == source ]]; then args=(-DLYQTRPC_SOURCE_DIR="$root"); fi
     cmake -S "$tmp/app" -B "$tmp/$mode" "${args[@]}"
     cmake --build "$tmp/$mode" -j2

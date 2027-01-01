@@ -137,10 +137,11 @@ lyqtRpc/
 │   ├── src/
 │   │   ├── client/           # RpcClient, ClientDiscover, 熔断器, ShmClient 系列
 │   │   ├── server/           # RpcServer, Registry, 选举, ShmServer 系列
-│   │   └── general/          # ShmChannel, LVProtocol, 消息工厂, 序列化器, 日志
-│   ├── tests/                # 309 个 GTest 单测
+│   │   └── general/          # ShmChannel, LVProtocol, 消息工厂, 序列化器
+│   ├── tests/                # 314 个 GTest 单测
 │   ├── example/              # 示例 + 压测
 │   ├── proto/                # protobuf 定义
+│   ├── log_system/           # 独立日志库（Git 子模块，dlmuduo 共用）
 │   └── muduo/                # dlmuduo 网络库（Git 子模块）
 ├── gateway/
 │   ├── src/                  # HttpServer, HttpRouter, GatewayHandler, DiagnoseHandler
@@ -175,6 +176,8 @@ cd lyqtRpc/rpc
 cmake --preset system -B build -DLCZ_RPC_BUILD_EXAMPLES=ON
 cmake --build build -j$(nproc)
 ```
+
+> 日志库 `log_system` 需要 {fmt} 12；如果系统只有旧版 fmt（如 Ubuntu 22.04 的 8.1.1），CMake 会自动下载并构建 fmt 12.2.0。
 
 **运行单测**：加 `-DLCZ_RPC_BUILD_TESTS=ON`（需已安装 `libgtest-dev`），构建后 `./build/bin/lcz_rpc_unit_tests`。
 
@@ -213,6 +216,6 @@ cmake --build build-vcpkg -j$(nproc)
 
 ## 许可证
 
-lyqtRpc 采用 [MIT 许可证](LICENSE)。[dlmuduo](rpc/muduo) 和其他第三方组件保留各自的许可证。
+lyqtRpc 采用 [MIT 许可证](LICENSE)。[dlmuduo](rpc/muduo)、[log_system](rpc/log_system) 和其他第三方组件保留各自的许可证。
 
 [更新日志](CHANGELOG.md)

@@ -7,9 +7,8 @@
 // Flat 的 G3-before 列由脚本以 LCZ_SHM_DISABLE_DIRECT_WRITE=1 启动本进程得到。
 // ==================================================================
 #include "bench_alloc_counter.h"
-#include "log_system/lcz_log.h" // dlmuduo 自带的日志库（与 lcz 是两套）
+#include "log_system/lcz_log.h"
 #include "src/general/message.hpp"
-#include "src/general/log_system/lcz_log.h"
 #include "src/general/shm_channel.hpp"
 #include "src/server/shm_server.hpp"
 #include "src/server/shm_server_proto.hpp"
@@ -148,10 +147,6 @@ int main(int argc, char *argv[])
     signal(SIGTERM, [](int)
            { running = false; });
     lcz::LoggerManager::getInstance().rootLogger()->setLevel(lcz::LogLevel::value::FATAL);
-    // dlmuduo 的 root logger 与 lcz 是两套，默认 DEBUG。proto 路径的
-    // LoopThread 每次 Poll 都会打一行调试日志（且不带换行），一次 3 秒案例
-    // 能写出约 20MB，日志格式化与写盘的分配/CPU 会混进服务端统计。
-    dlmuduo::LoggerManager::getInstance().rootLogger()->setLevel(dlmuduo::LogLevel::value::FATAL);
 
     std::string notify_path;
     if (path == "json")

@@ -30,6 +30,7 @@ target_include_directories(lcz_registry_store
 target_link_libraries(lcz_registry_store
   PUBLIC
     CURL::libcurl
+    lcz::log_system
     $<BUILD_INTERFACE:jsoncpp_lib>
     $<INSTALL_INTERFACE:jsoncpp_lib>
 )
@@ -48,6 +49,7 @@ target_include_directories(lcz_shm
 target_link_libraries(lcz_shm
   PUBLIC
     lcz_rpc_proto
+    lcz::log_system
     pthread
 )
 
@@ -70,6 +72,7 @@ target_link_libraries(lcz_rpc
     lcz_registry_store
     lcz_shm
     lczmuduo
+    lcz::log_system
     $<BUILD_INTERFACE:jsoncpp_lib>
     $<INSTALL_INTERFACE:jsoncpp_lib>
     lcz_rpc_proto

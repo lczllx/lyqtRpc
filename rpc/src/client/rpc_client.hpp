@@ -15,7 +15,7 @@
 #include <thread>
 #include <random>
 #include "general/publicconfig.hpp"
-#include "general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include "general/metrics_hooks.hpp"
 #include "server/memory_circuit_store.hpp"
 

@@ -8,7 +8,7 @@
 #     .github/workflows/ci.yml
 #
 # 流程要点：
-#   1. checkout + submodules:recursive — 拉取 lczllx/dlmuduo
+#   1. checkout + submodules:recursive — 拉取 dlmuduo 与 log_system 子模块
 #   2. apt 安装依赖（与 README 一致，含 libgtest-dev + libflatbuffers-dev）
 #   3. 在 rpc/build 全量编译：examples（含 SHM Proto ZC）+ 单元测试
 #   4. 运行 lcz_rpc_unit_tests
@@ -75,8 +75,27 @@ jobs:
             flatbuffers-compiler \
             libgtest-dev
 
-      # 提前失败并给出可读提示：仓库根是否含 rpc/、dlmuduo 子模块是否拉下
-      - name: Verify repo layout and dlmuduo submodule
+      # log_system 需要 {fmt} 12.2.0；Ubuntu 22.04 的 libfmt-dev 8.1.1 太旧。
+      # 这里单独安装到临时前缀，既供源码构建复用也供安装包下游 find_package(fmt 12) 使用。
+      - name: Build and install fmt 12.2.0
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/fmt-12.2.0.tar.gz \
+            https://github.com/fmtlib/fmt/archive/refs/tags/12.2.0.tar.gz
+          echo "8b852bb5aa6e7d8564f9e81394055395dd1d1936d38dfd3a17792a02bebd7af0  /tmp/fmt-12.2.0.tar.gz" \
+            | sha256sum -c -
+          rm -rf /tmp/fmt-src /tmp/fmt-build /tmp/deps
+          mkdir -p /tmp/fmt-src
+          tar -xzf /tmp/fmt-12.2.0.tar.gz -C /tmp/fmt-src --strip-components=1
+          cmake -S /tmp/fmt-src -B /tmp/fmt-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/deps \
+            -DFMT_DOC=OFF -DFMT_TEST=OFF -DFMT_INSTALL=ON
+          cmake --build /tmp/fmt-build -j"$(nproc)"
+          cmake --install /tmp/fmt-build
+
+      # 提前失败并给出可读提示：仓库根是否含 rpc/、dlmuduo / log_system 子模块是否拉下
+      - name: Verify repo layout and submodules
         run: |
           if [ ! -f rpc/CMakeLists.txt ]; then
             echo "::error title=路径不对::仓库根下没有 rpc/CMakeLists.txt。若 GitHub 上只有 rpc 目录内容、没有外层 rpc 文件夹，请把 ci.yml 里的 working-directory: rpc 改为在仓库根执行 cmake。"
@@ -86,15 +105,21 @@ jobs:
             echo "::error title=子模块未拉取::缺少 rpc/muduo。请确认已推送 .gitmodules，且 checkout 使用 submodules: recursive。"
             exit 1
           fi
+          if [ ! -f rpc/log_system/CMakeLists.txt ]; then
+            echo "::error title=子模块未拉取::缺少 rpc/log_system。请确认已推送 .gitmodules，且 checkout 使用 submodules: recursive。"
+            exit 1
+          fi
 
       - name: Test installed and source consumers
+        env:
+          CMAKE_PREFIX_PATH: /tmp/deps
         run: bash autobuild/test_consumer.sh
 
       # CMake 工程在子目录 rpc/（不是仓库根）
       # 使用 CMakePresets.json 的 system 预设：/usr/bin/gcc + /usr/bin/g++
       - name: Configure CMake
         working-directory: rpc
-        run: cmake --preset system -B build -DLCZ_RPC_BUILD_TESTS=ON -DLCZ_RPC_BUILD_EXAMPLES=ON
+        run: cmake --preset system -B build -DCMAKE_PREFIX_PATH=/tmp/deps -DLCZ_RPC_BUILD_TESTS=ON -DLCZ_RPC_BUILD_EXAMPLES=ON
 
       # 全量编译：dlmuduo + proto + 所有 example + 单元测试
       - name: Build entire RPC project

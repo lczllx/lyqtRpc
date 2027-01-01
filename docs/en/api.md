@@ -1,6 +1,6 @@
 # C++ API and package integration
 
-This guide covers the current Linux source tree. Start with a recursive checkout and the [system dependencies](../../README.md#build). Use a C++20 compiler. The standalone build needs Boost headers, protoc and the Protobuf development files, JsonCpp, libcurl and threads. Install the matching development packages on the consumer machine too. The SDK does not bundle system libraries.
+This guide covers the current Linux source tree. Start with a recursive checkout and the [system dependencies](../../README.md#build). Use a C++20 compiler. The standalone build needs Boost headers, protoc and the Protobuf development files, JsonCpp, libcurl, {fmt} 12 and threads. If {fmt} 12 is not installed, the build downloads and builds fmt 12.2.0 from source. Install the matching development packages on the consumer machine too. The SDK does not bundle system libraries.
 
 ## Install and consume
 
@@ -29,7 +29,7 @@ The target supplies C++20, include paths, static archives and transitive links. 
 
 ## Build from source inside another project
 
-Replace the `find_package` line with `add_subdirectory(path/to/lyqtRpc/rpc lyqtRpc)`. Initialize the dlmuduo submodule first. Examples and the HTTP gateway default to off in this mode. The same target is available. [The example](../../examples/consumer/CMakeLists.txt) accepts `-DLYQTRPC_SOURCE_DIR=/absolute/path/to/lyqtRpc`. Run `bash autobuild/test_consumer.sh` to check both modes outside the source tree.
+Replace the `find_package` line with `add_subdirectory(path/to/lyqtRpc/rpc lyqtRpc)`. Initialize the `rpc/muduo` and `rpc/log_system` submodules first (`git submodule update --init --recursive`). Examples and the HTTP gateway default to off in this mode. The same target is available. [The example](../../examples/consumer/CMakeLists.txt) accepts `-DLYQTRPC_SOURCE_DIR=/absolute/path/to/lyqtRpc`. Run `bash autobuild/test_consumer.sh` to check both modes outside the source tree.
 
 ## API reference
 

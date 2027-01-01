@@ -8,7 +8,7 @@
 #include "general/shm_channel.hpp"
 #include "general/shm_connection.hpp"
 #include "general/message.hpp"
-#include "general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include "EventLoop.hpp"
 #include "LoopThread.hpp"
 #include "Channel.hpp"

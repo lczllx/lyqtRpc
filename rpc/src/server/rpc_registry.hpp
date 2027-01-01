@@ -3,7 +3,7 @@
 #include "general/message.hpp"
 #include "general/dispacher.hpp"
 #include "general/publicconfig.hpp"
-#include "general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include "registry_store.hpp"
 #include <iostream>
 #include <set>

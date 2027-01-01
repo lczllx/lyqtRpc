@@ -9,7 +9,7 @@
 #include "src/general/message.hpp"
 #include "src/general/metrics.hpp"
 #include "src/general/metrics_server.hpp"
-#include "src/general/log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include <iostream>
 #include <thread>
 #include <signal.h>

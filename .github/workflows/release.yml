@@ -63,7 +63,8 @@ jobs:
       - name: Configure & Build
         working-directory: rpc
         run: |
-          cmake --preset system -B build -DLCZ_RPC_BUILD_TESTS=ON -DLCZ_RPC_BUILD_EXAMPLES=ON
+          cmake --preset system -B build -DCMAKE_DISABLE_FIND_PACKAGE_fmt=TRUE \
+            -DLCZ_RPC_BUILD_TESTS=ON -DLCZ_RPC_BUILD_EXAMPLES=ON
           cmake --build build -j$(nproc)
 
       - name: Run unit tests

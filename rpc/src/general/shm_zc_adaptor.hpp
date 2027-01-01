@@ -26,7 +26,7 @@
 #include <typeinfo>
 #include "./publicconfig.hpp"
 #include "./shm_channel.hpp"
-#include "./log_system/lcz_log.h"
+#include "log_system/lcz_log.h"
 #include "flatbuffers/flatbuffers.h"
 #include <concepts>
 #include <type_traits>
