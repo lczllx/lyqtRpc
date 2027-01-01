@@ -51,7 +51,7 @@ RUN if [ ! -f /src/rpc/muduo/CMakeLists.txt ]; then \
 RUN if [ ! -f /src/rpc/log_system/CMakeLists.txt ]; then \
         echo ">>> log_system 子模块未初始化，自动拉取..."; \
         mkdir -p /src/rpc/log_system && \
-        wget -qO- https://github.com/lczllx/ly_bifurc-/archive/3a05cdf845581e48e69f29c70e50996b4d6f9484.tar.gz | \
+        wget -qO- https://github.com/lczllx/ly_bifurc-/archive/18b48b6e9691aac73944dae1fe900da9de99f8be.tar.gz | \
         tar -xz --strip-components=1 -C /src/rpc/log_system && \
         echo ">>> log_system 拉取完成"; \
     fi
